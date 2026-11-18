@@ -29,7 +29,7 @@ use eframe::egui::Color32;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::theme::Palette;
+use super::theme::{same_id, Palette, GRAPHITE_ID};
 use super::theme_color::{blend, from_hex};
 use super::theme_defaults::{
     ACCENT_SOFT_BLEND_DARK, ACCENT_SOFT_BLEND_GRAPHITE, ACCENT_SOFT_BLEND_LIGHT,
@@ -257,7 +257,7 @@ pub fn parse(id: &str, text: &str, fallback: &Palette) -> Result<ParsedTheme, St
     // Derive the tinted accent surface unless the file provides it explicitly,
     // so the exact shipped values round-trip and partial edits stay consistent.
     if !accent_soft_seen {
-        let ratio = if id.eq_ignore_ascii_case("graphite") {
+        let ratio = if same_id(id, GRAPHITE_ID) {
             ACCENT_SOFT_BLEND_GRAPHITE
         } else if palette.is_light {
             ACCENT_SOFT_BLEND_LIGHT
@@ -372,7 +372,7 @@ pub fn parse_markdown(id: &str, text: &str, fallback: &Palette) -> ParsedTheme {
     }
 
     if !accent_soft_seen {
-        let ratio = if id.eq_ignore_ascii_case("graphite") {
+        let ratio = if same_id(id, GRAPHITE_ID) {
             ACCENT_SOFT_BLEND_GRAPHITE
         } else if palette.is_light {
             ACCENT_SOFT_BLEND_LIGHT

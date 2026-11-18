@@ -127,6 +127,14 @@ pub fn load_json<T: DeserializeOwned + Default>(
     T::default()
 }
 
+/// Whether a file holds a JSON document at all. Only the two paths that must
+/// not destroy data on a guess ask this, and neither cares about the shape.
+fn parses_as_json(path: &Path) -> bool {
+    read_text(path)
+        .map(|text| serde_json::from_str::<serde_json::Value>(&text).is_ok())
+        .unwrap_or(false)
+}
+
 /// Atomic write with a rolling single backup. Used for the config files, where
 /// the previous version is worth keeping.
 pub fn write_json_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
@@ -138,9 +146,10 @@ pub fn write_json_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     let bak = sidecar(path, "bak");
     fs::write(&tmp, text)?;
 
-    if path.exists() {
-        // If the rotation fails (AV/indexer lock), keep going: the new save is
-        // more important than the backup.
+    // Rotate only a parseable main: a truncated file in the backup slot would
+    // overwrite the last known-good backup. If the rotation fails
+    // (AV/indexer lock), keep going: the new save is more important.
+    if path.exists() && parses_as_json(path) {
         let _ = fs::rename(path, &bak);
     }
 
@@ -158,25 +167,38 @@ pub fn write_text_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     commit_tmp(path, &tmp)
 }
 
-/// Move the finished temp file into place, retrying via copy when Windows holds
-/// the target briefly.
+/// Move the finished temp file into place, retrying when Windows holds the
+/// target briefly.
+///
+/// The live file is never written in place: a copy that dies midway (disk full,
+/// AV, power cut) leaves it truncated, and the next save would rotate that
+/// partial file into the only backup. The fallback copies to a second temp and
+/// renames that in, which is atomic even while the target is locked.
 fn commit_tmp(path: &Path, tmp: &Path) -> anyhow::Result<()> {
-    match fs::rename(tmp, path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            // Windows sometimes holds the target briefly. Retry via copy.
-            match fs::copy(tmp, path) {
-                Ok(_) => {
-                    let _ = fs::remove_file(tmp);
-                    Ok(())
-                }
-                Err(second) => Err(anyhow::anyhow!(
-                    "writing {}: rename failed ({first}); copy failed ({second})",
-                    file_label(path)
-                )),
-            }
-        }
-    }
+    let first = match fs::rename(tmp, path) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    let staged = sidecar(path, "staged");
+    let replace = || {
+        fs::copy(tmp, &staged)?;
+        fs::rename(&staged, path)
+    };
+    let second = match replace() {
+        Ok(()) => return Ok(()),
+        // Retry once: an AV/indexer lock is usually gone by the next attempt.
+        Err(_) => match replace() {
+            Ok(()) => return Ok(()),
+            Err(second) => second,
+        },
+    };
+
+    let _ = fs::remove_file(&staged);
+    Err(anyhow::anyhow!(
+        "writing {}: rename failed ({first}); staged copy failed twice ({second})",
+        file_label(path)
+    ))
 }
 
 /// Remove leftover temp files after a successful load.
@@ -186,12 +208,18 @@ pub fn sweep_tmp(dir: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path
+        if !path
             .file_name()
             .map(|name| name.to_string_lossy().ends_with(".tmp"))
             .unwrap_or(false)
         {
-            let _ = fs::remove_file(path);
+            continue;
+        }
+        // A temp that still parses is the newest data when the main file could
+        // not be replaced, and `load_json` keeps it for exactly that reason.
+        // Unparseable garbage (or an unreadable file) is safe to sweep.
+        if !parses_as_json(&path) {
+            let _ = fs::remove_file(&path);
         }
     }
 }
@@ -237,6 +265,56 @@ mod tests {
             numbered.file_name().unwrap().to_string_lossy(),
             "libraries.json.corrupt.2"
         );
+    }
+
+    /// A failed commit must leave the live file exactly as it was: the old
+    /// truncating copy could destroy the only good file and then its backup.
+    #[test]
+    fn a_failed_commit_should_leave_the_live_file_untouched() {
+        let dir = test_dir("io-commit-fails");
+        let path = dir.join("settings.json");
+        fs::write(&path, "{\"kept\": true}").unwrap();
+        // Never written, so both the rename and the staged copy fail.
+        let tmp = sidecar(&path, "tmp");
+
+        assert!(commit_tmp(&path, &tmp).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"kept\": true}");
+        assert!(!sidecar(&path, "staged").exists());
+    }
+
+    /// A truncated main must not take the backup slot: the previous save is the
+    /// last known-good version and the corrupt file already has `.corrupt`.
+    #[test]
+    fn a_corrupt_main_should_not_rotate_into_the_backup_slot() {
+        let dir = test_dir("io-rotate-corrupt");
+        let path = dir.join("settings.json");
+
+        write_json_atomic(&path, "{\"save\": 1}").unwrap();
+        write_json_atomic(&path, "{\"save\": 2}").unwrap();
+        fs::write(&path, "{ truncated").unwrap();
+        write_json_atomic(&path, "{\"save\": 3}").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"save\": 3}");
+        assert_eq!(
+            fs::read_to_string(sidecar(&path, "bak")).unwrap(),
+            "{\"save\": 1}",
+            "the last good backup survived a truncated main"
+        );
+    }
+
+    /// A parseable temp is deliberately kept by `load_json`; only garbage is swept.
+    #[test]
+    fn sweep_should_keep_a_valid_temp_and_drop_garbage() {
+        let dir = test_dir("io-sweep");
+        let good = dir.join("settings.json.tmp");
+        let bad = dir.join("libraries.json.tmp");
+        fs::write(&good, "{\"kept\": 1}").unwrap();
+        fs::write(&bad, "{ broken").unwrap();
+
+        sweep_tmp(&dir);
+
+        assert!(good.exists(), "a valid temp is the newest data; keep it");
+        assert!(!bad.exists(), "a garbage temp is safe to sweep");
     }
 
     /// A config export is a file the user picked: it replaces cleanly and never

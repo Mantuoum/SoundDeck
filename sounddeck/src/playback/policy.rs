@@ -144,7 +144,7 @@ pub enum Refusal {
     NoAudio,
     /// [`RETAINED_SOUND_CAP`] sounds are already resident.
     SoundCap,
-    /// [`RETAINED_BYTES_CAP`] would be crossed.
+    /// `caps.total_bytes` (the RAM budget) would be crossed.
     ByteCap,
     /// The process commit could not be queried, so growth fails closed.
     ProcessUnreadable,
@@ -233,8 +233,11 @@ pub fn route(request: &Request) -> Route {
 
 /// Admits or refuses a sound of `bytes` against `usage` and `caps`.
 ///
-/// `process_bytes` is the current private commit when known. `None` means the
-/// platform refused to tell us, and admission fails closed.
+/// `process_bytes` is the private commit when known, and it **MUST be measured
+/// before the incoming buffer is allocated**: [`admit`] adds `bytes` to that
+/// figure itself, so a value taken after the decode would count the same buffer
+/// twice and refuse a sound that fits. `None` means the platform refused to tell
+/// us, and admission fails closed.
 pub fn admit(
     usage: Usage,
     bytes: usize,
@@ -586,6 +589,33 @@ mod tests {
         let near = caps.process_ceiling - caps.process_headroom - 1000;
         assert_eq!(
             admit(Usage::default(), 1_000_000, Some(near), &caps),
+            Err(Refusal::ProcessCeiling)
+        );
+    }
+
+    /// Pinning test for the loader's contract: the process figure is measured
+    /// *before* the decode, so it does not include the sound being weighed. A
+    /// sound equal to the whole default budget must then be admitted on an empty
+    /// cache — measuring after the decode counted the buffer twice and refused it
+    /// even with nothing resident.
+    #[test]
+    fn a_budget_sized_sound_is_admitted_on_an_empty_cache() {
+        let caps = caps();
+        // The app's own private commit, as the loader sees it before decoding.
+        let baseline = 70 * MIB;
+        assert_eq!(
+            admit(Usage::default(), caps.total_bytes, Some(baseline), &caps),
+            Ok(())
+        );
+        // The same buffer already counted once is a process-ceiling refusal, so a
+        // post-decode measurement is never a valid input.
+        assert_eq!(
+            admit(
+                Usage::default(),
+                caps.total_bytes,
+                Some(baseline + caps.total_bytes),
+                &caps
+            ),
             Err(Refusal::ProcessCeiling)
         );
     }

@@ -76,7 +76,8 @@ struct Playable {
     probe_pending: bool,
     generation: u64,
     retain: bool,
-    /// Last time this buffer was played or admitted, used for LRU eviction.
+    /// Last time this buffer was played or admitted (the loader stamps it on
+    /// admission too), used for LRU eviction.
     last_used: Instant,
 }
 
@@ -402,10 +403,11 @@ impl Playback {
 
     /// Enable or disable keeping this sound in RAM.
     ///
-    /// Re-enabling is a fresh attempt, so a previous refusal is dropped. A call
-    /// that does not change the flag (the tab-switch sync re-asserts it on every
-    /// switch) is a no-op: clearing the refusal there would decode the same
-    /// unfittable file again and log the same line again on every switch.
+    /// Re-enabling is a fresh attempt, so a previous refusal or decode failure is
+    /// dropped. A call that does not change the flag (the tab-switch sync
+    /// re-asserts it on every switch) is a no-op: clearing those verdicts there
+    /// would decode the same unfittable file again and log the same line again on
+    /// every switch.
     pub fn set_retain(&self, id: u64, retain: bool) {
         let mut job = None;
         {
@@ -420,8 +422,17 @@ impl Playback {
             if retain {
                 if !was_retained {
                     entry.refused = None;
+                    entry.error = None;
                 }
-                if entry.samples.is_none() && !entry.loading && entry.refused.is_none() {
+                if entry.samples.is_none()
+                    && !entry.loading
+                    && entry.refused.is_none()
+                    // A failed decode or a missing file is a verdict, not a
+                    // transient state: retrying it on every tab switch would
+                    // re-queue the same work and log the same failure again.
+                    && entry.error.is_none()
+                    && !entry.missing
+                {
                     entry.loading = true;
                     job = Some(Job {
                         id,
@@ -431,9 +442,18 @@ impl Playback {
                     });
                 }
             } else {
+                // Invalidate a decode that is in flight: its `keep` came from the
+                // old snapshot, so it must not land resident after the toggle.
+                // `loading` is already false, so the stale job cannot wedge it.
+                // Only a decode in flight needs it — bumping on every tab switch
+                // (which re-asserts this flag) would throw away a live probe.
+                let invalidate = entry.loading;
                 entry.samples = None;
                 entry.loading = false;
                 entry.refused = None;
+                if invalidate {
+                    entry.generation += 1;
+                }
             }
         }
         self.send_job(job);
@@ -448,7 +468,14 @@ impl Playback {
             let Some(entry) = state.get_mut(&id) else {
                 return;
             };
-            if !entry.retain || entry.samples.is_some() || entry.loading || entry.refused.is_some()
+            // A decode failure or a missing file is a verdict; only a reload, a
+            // relink or a new trigger may retry it.
+            if !entry.retain
+                || entry.samples.is_some()
+                || entry.loading
+                || entry.refused.is_some()
+                || entry.error.is_some()
+                || entry.missing
             {
                 return;
             }
@@ -780,8 +807,47 @@ fn verdict(result: Result<(), Refusal>) -> Admission {
     }
 }
 
+/// Undoes the flags a preload job set before it bailed out.
+///
+/// The job marks the sound `loading` (and often `pending_play`) before the decode
+/// starts, so every early return after that point has to clear them — otherwise
+/// the entry reads as "already decoding" for the rest of the session and no later
+/// trigger ever gets past it. Generation-guarded, so a newer job that owns the
+/// entry keeps its flags. The user is told through the event channel because a
+/// sound that silently never loads would look healthy on the board.
+fn abandon_job(
+    state: &Mutex<HashMap<u64, Playable>>,
+    events: &Sender<PlaybackEvent>,
+    id: u64,
+    generation: u64,
+) {
+    // Recovery, not a bail-out: this runs exactly when the normal path gave up,
+    // and a poisoned entry still holds valid flags that have to be cleared.
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = state.get_mut(&id) else {
+        return;
+    };
+    if entry.generation != generation {
+        return;
+    }
+    entry.loading = false;
+    entry.pending_play = false;
+    let _ = events.send(PlaybackEvent::Failed {
+        id,
+        message: "preloading stopped early; it plays from disk".into(),
+        missing: false,
+    });
+}
+
 /// Frees cached buffers until `need` more bytes fit, then reports whether they
 /// now do.
+///
+/// `process` is the private commit **measured before `need` bytes were
+/// allocated** ([`policy::process_bytes`], read by the caller ahead of the
+/// decode). [`policy::admit`] adds `need` to it, so a figure taken after the
+/// decode would count the incoming buffer twice and refuse a sound that fits.
 ///
 /// How many buffers to drop — including "none, this cannot be fixed" — is
 /// [`plan_evictions`]'s decision; this function only collects the candidates,
@@ -796,9 +862,9 @@ fn evict_to_fit(
     engine: &Engine,
     need: usize,
     skip: u64,
+    process: Option<usize>,
     caps: &Caps,
 ) -> Admission {
-    let process = policy::process_bytes();
     let (usage, candidates) = {
         let Ok(state) = state.lock() else {
             return Admission::Unavailable;
@@ -883,26 +949,44 @@ fn loader_loop(
                 );
             }
             Route::Preload => {
+                // Measured before the decode allocates the buffer: `admit` adds
+                // this sound's bytes to the figure itself, so taking it afterwards
+                // would count the same buffer twice.
+                let process = policy::process_bytes();
                 let decoded = decode_file_bounded(&path, caps.per_sound_bytes);
                 match decoded {
                     Ok(audio) => {
                         let bytes = audio.samples.len() * policy::SAMPLE_BYTES;
                         let (keep, refusal) =
-                            match evict_to_fit(&state, &engine, bytes, job.id, &caps) {
+                            match evict_to_fit(&state, &engine, bytes, job.id, process, &caps) {
                                 Admission::Admitted => (true, None),
                                 Admission::Refused(reason) => (false, Some(reason)),
-                                Admission::Unavailable => continue,
+                                Admission::Unavailable => {
+                                    abandon_job(&state, &events, job.id, job.generation);
+                                    continue;
+                                }
                             };
                         let pending;
                         let mut completed = None;
                         {
-                            let Ok(mut state) = state.lock() else {
-                                continue;
+                            let mut state = match state.lock() {
+                                Ok(state) => state,
+                                Err(poisoned) => {
+                                    // A failed `lock()` still owns its guard, so
+                                    // release it before the retry in `abandon_job`
+                                    // or this thread would deadlock on itself.
+                                    drop(poisoned.into_inner());
+                                    abandon_job(&state, &events, job.id, job.generation);
+                                    continue;
+                                }
                             };
                             let Some(entry) = state.get_mut(&job.id) else {
+                                // The sound left the board while it decoded, so
+                                // there are no flags left to clear.
                                 continue;
                             };
                             if entry.generation != job.generation {
+                                // A newer job owns the entry's flags now.
                                 continue;
                             }
                             entry.loading = false;
@@ -913,6 +997,8 @@ fn loader_loop(
                             if keep {
                                 entry.samples = Some(audio.samples.clone());
                                 entry.refused = None;
+                                // LRU must follow usage, not registration order.
+                                entry.last_used = Instant::now();
                                 completed = Some((audio.duration_secs, bytes));
                             } else {
                                 entry.refused = refusal;
@@ -962,8 +1048,15 @@ fn loader_loop(
                     Err(BoundedDecodeError::Failed(message)) => {
                         let message = format!("{message:#}");
                         {
-                            let Ok(mut state) = state.lock() else {
-                                continue;
+                            let mut state = match state.lock() {
+                                Ok(state) => state,
+                                Err(poisoned) => {
+                                    // Same as the settle above: release the guard
+                                    // the failed `lock()` still owns first.
+                                    drop(poisoned.into_inner());
+                                    abandon_job(&state, &events, job.id, job.generation);
+                                    continue;
+                                }
                             };
                             let Some(entry) = state.get_mut(&job.id) else {
                                 continue;
@@ -1007,8 +1100,16 @@ fn stream_instead(
     let pending;
     let report;
     {
-        let Ok(mut state) = state.lock() else {
-            return;
+        let mut state = match state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                // The failed lock still owns its guard, so release it before the
+                // retry in `abandon_job`, which clears the `loading` flag the
+                // queued job would otherwise leave behind for the session.
+                drop(poisoned.into_inner());
+                abandon_job(state, events, id, generation);
+                return;
+            }
         };
         let Some(entry) = state.get_mut(&id) else {
             return;
@@ -1132,6 +1233,10 @@ mod tests {
 
     const MIB: usize = 1024 * 1024;
 
+    /// A private-commit figure far below every cap, as the loader measures it
+    /// *before* a decode allocates the sound's buffer.
+    const ROOMY_PROCESS: Option<usize> = Some(60 * MIB);
+
     #[test]
     fn a_long_sound_is_refused() {
         let dir = temp_dir("long");
@@ -1181,6 +1286,113 @@ mod tests {
         assert!(playback.info(1).loaded);
         drop(playback);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_admitted_sound_is_stamped_as_recently_used() {
+        let dir = temp_dir("admit-stamp");
+        let path = dir.join("tone.wav");
+        write_wav(&path, 1);
+
+        let engine = Arc::new(Engine::new(1.0, 1.0, 0.0));
+        let playback = Playback::new(engine);
+        playback.register(51, path, 1.0, 0.0);
+        // Registration time must not pass for usage: LRU has to see the admission.
+        if let Ok(mut state) = playback.state.lock() {
+            if let Some(entry) = state.get_mut(&51) {
+                entry.last_used = Instant::now() - Duration::from_secs(10_000);
+            }
+        }
+
+        playback.set_retain(51, true);
+        let events = wait_for_events(&playback, Duration::from_secs(5));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, PlaybackEvent::Loaded { .. })),
+            "expected a load, got {events:?}"
+        );
+
+        let age = playback
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.get(&51).map(|entry| entry.last_used.elapsed()))
+            .unwrap_or(Duration::from_secs(10_000));
+        assert!(
+            age < Duration::from_secs(5),
+            "admission must stamp last_used instead of leaving registration order in place"
+        );
+        drop(playback);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A failed decode is a verdict: the tab-switch sync re-asserts the flag and
+    /// asks for the sound on every switch, and neither may queue the decode again
+    /// or report the same failure again.
+    #[test]
+    fn a_failed_decode_is_not_retried_on_every_sync() {
+        let dir = temp_dir("failed-once");
+        let path = dir.join("broken.wav");
+        fs::write(&path, b"not an audio file at all").unwrap();
+
+        let engine = Arc::new(Engine::new(1.0, 1.0, 0.0));
+        let playback = Playback::new(engine);
+        playback.register(61, path, 1.0, 0.0);
+        playback.set_retain(61, true);
+
+        let events = wait_for_events(&playback, Duration::from_secs(5));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, PlaybackEvent::Failed { .. })),
+            "the first attempt must report the failure, got {events:?}"
+        );
+        assert!(playback.info(61).error.is_some());
+
+        for _ in 0..3 {
+            playback.set_retain(61, true);
+            playback.ensure_loaded(61);
+        }
+        thread::sleep(Duration::from_millis(200));
+
+        assert!(
+            !playback
+                .poll_events()
+                .iter()
+                .any(|event| matches!(event, PlaybackEvent::Failed { .. })),
+            "a failed decode must be reported once, not once per switch"
+        );
+        assert!(
+            !playback.info(61).loading,
+            "the entry must not look stuck mid-decode"
+        );
+        drop(playback);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switching_preload_off_invalidates_a_decode_in_flight() {
+        let engine = Arc::new(Engine::new(1.0, 1.0, 0.0));
+        let playback = Playback::new(engine);
+        playback.register(52, PathBuf::from("Z:\\nope.wav"), 1.0, 0.0);
+        let generation = {
+            let mut state = playback.state.lock().unwrap();
+            let entry = state.get_mut(&52).unwrap();
+            entry.retain = true;
+            entry.loading = true;
+            entry.generation
+        };
+
+        playback.set_retain(52, false);
+
+        let state = playback.state.lock().unwrap();
+        let entry = state.get(&52).unwrap();
+        assert!(!entry.loading);
+        assert_ne!(
+            entry.generation, generation,
+            "a decode decided on the old snapshot must not land resident"
+        );
     }
 
     #[test]
@@ -1548,6 +1760,51 @@ mod tests {
         );
     }
 
+    /// A bail-out after the job marked the sound `loading` must clear those flags,
+    /// or every later trigger takes the "already decoding" branch for the session.
+    #[test]
+    fn abandoning_a_job_clears_the_flags_that_wedged_the_sound() {
+        let mut entries = HashMap::new();
+        let mut entry = Playable::new(PathBuf::from("tone.wav"), 1.0, 0.0);
+        entry.loading = true;
+        entry.pending_play = true;
+        entry.generation = 7;
+        entries.insert(77, entry);
+        let state = Mutex::new(entries);
+        let (events, received) = unbounded::<PlaybackEvent>();
+
+        abandon_job(&state, &events, 77, 7);
+
+        {
+            let entries = state.lock().unwrap();
+            let entry = entries.get(&77).unwrap();
+            assert!(!entry.loading, "a stuck flag blocks every later trigger");
+            assert!(!entry.pending_play);
+        }
+        assert!(
+            matches!(
+                received.try_recv(),
+                Ok(PlaybackEvent::Failed {
+                    id: 77,
+                    missing: false,
+                    ..
+                })
+            ),
+            "a sound that never loads must reach the log"
+        );
+
+        // A newer job owns the entry, so the stale helper must leave it alone.
+        let mut entries = HashMap::new();
+        let mut entry = Playable::new(PathBuf::from("tone.wav"), 1.0, 0.0);
+        entry.loading = true;
+        entry.generation = 8;
+        entries.insert(77, entry);
+        let state = Mutex::new(entries);
+        abandon_job(&state, &events, 77, 7);
+        assert!(state.lock().unwrap().get(&77).unwrap().loading);
+        assert!(received.try_recv().is_err());
+    }
+
     /// B1: one file that can never fit must not take the cache — and with it the
     /// rest of a preload batch — down with it.
     #[test]
@@ -1571,6 +1828,7 @@ mod tests {
             &engine,
             policy::Caps::default().per_sound_bytes + 1,
             99,
+            ROOMY_PROCESS,
             &policy::Caps::default(),
         );
         assert_eq!(admission, Admission::Refused(Refusal::TooLarge));
@@ -1683,6 +1941,7 @@ mod tests {
                 &engine,
                 bytes,
                 admitted_id,
+                ROOMY_PROCESS,
                 &policy::Caps::default()
             ),
             Admission::Admitted

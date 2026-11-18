@@ -104,27 +104,20 @@ impl Settings {
         self.monitor_volume = finite_or(self.monitor_volume, 1.0).clamp(0.0, 1.0);
         self.cable_volume = finite_or(self.cable_volume, 1.0).clamp(0.0, 1.0);
         self.master_gain_db = finite_or(self.master_gain_db, 0.0).clamp(0.0, 12.0);
-        self.loop_path = self.loop_path.take().and_then(|path| {
-            let trimmed = path.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
+        // A hand-edited file may pad any of these: an untrimmed device name no
+        // longer matches the silent sentinel, so the silenced slot would resolve
+        // to a real device again (FR-5.5.9).
+        trimmed_option(&mut self.monitor_device);
+        trimmed_option(&mut self.cable_device);
+        trimmed_option(&mut self.monitor_name);
+        trimmed_option(&mut self.cable_name);
+        trimmed_option(&mut self.loop_path);
         self.loop_volume = finite_or(self.loop_volume, 1.0).clamp(0.0, 1.0);
         self.ram_budget_mb = self.ram_budget_mb.clamp(
             crate::model::RAM_BUDGET_MIN_MB,
             crate::model::RAM_BUDGET_MAX_MB,
         );
-        self.stop_all_hotkey = self.stop_all_hotkey.take().and_then(|label| {
-            let trimmed = label.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
+        trimmed_option(&mut self.stop_all_hotkey);
     }
 
     /// Every field back to its default. Settings only: libraries, sounds and
@@ -153,6 +146,18 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     } else {
         fallback
     }
+}
+
+/// Free text from a hand-edited file: trimmed, and a blank value is no value.
+fn trimmed_option(value: &mut Option<String>) {
+    *value = value.take().and_then(|text| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
 }
 
 /// First id at or above `from` that no entry holds, falling back to the low ids
@@ -310,7 +315,10 @@ pub fn load(base: &Path) -> Loaded {
     let legacy = base.join(crate::model::CONFIG_FILE);
     let mut warnings = Vec::new();
 
-    if legacy.exists() && !(settings_file.exists() && libraries_file.exists()) {
+    // Import only when neither new file exists. A half-written config (say
+    // libraries.json beside a missing settings.json) is recovered from its
+    // sidecars and defaults; it must never be overwritten by the legacy import.
+    if legacy.exists() && !(settings_file.exists() || libraries_file.exists()) {
         if let Some(loaded) = migrate::import(base, &mut warnings) {
             io::sweep_tmp(&dir);
             // `import` returns its own warnings inside `loaded`.
@@ -523,6 +531,29 @@ mod tests {
         assert_eq!(settings.loop_volume, 0.0);
     }
 
+    /// Device ids and names are hand-editable: a padded silent label must still
+    /// match the sentinel, or the silenced slot resolves to a real device again.
+    #[test]
+    fn device_fields_should_be_trimmed_when_a_file_is_hand_edited() {
+        let mut settings = Settings {
+            monitor_device: Some(" dev-a ".into()),
+            cable_device: Some("   ".into()),
+            monitor_name: Some(" None (silent) ".into()),
+            cable_name: Some(" Cable ".into()),
+            ..Settings::default()
+        };
+        settings.normalize();
+
+        assert_eq!(settings.monitor_device.as_deref(), Some("dev-a"));
+        assert_eq!(settings.cable_device, None, "a blank id is unset");
+        assert_eq!(
+            settings.monitor_name.as_deref(),
+            Some("None (silent)"),
+            "the silent label must survive a stray space"
+        );
+        assert_eq!(settings.cable_name.as_deref(), Some("Cable"));
+    }
+
     #[test]
     fn the_ram_budget_defaults_and_clamps_on_load() {
         let mut settings = Settings::default();
@@ -587,6 +618,54 @@ mod tests {
         // Re-loading uses the new files, not the backup.
         let again = load(&base);
         assert_eq!(again.libraries[0].sounds.len(), 2);
+    }
+
+    /// A legacy file beside a half-existing board is not imported: the board is
+    /// the newer data and the import would have rotated it away.
+    #[test]
+    fn a_legacy_file_beside_an_existing_libraries_file_is_not_imported() {
+        let base = temp_base("migrate-alongside");
+        fs::write(
+            base.join(crate::model::CONFIG_FILE),
+            json!({
+                "version": 1,
+                "sounds": [{
+                    "id": 7, "name": "Legacy", "path": "audio/legacy.wav",
+                    "hotkey": null, "volume": 1.0, "ram": null, "library_id": 1
+                }],
+                "libraries": [ { "id": 1, "name": "Main" } ],
+                "theme": "macchiato",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        save_libraries(
+            &libraries_path(&base),
+            &[LibraryConfig {
+                id: 1,
+                name: "Main".into(),
+                sounds: vec![sound(1, "kept")],
+            }],
+        )
+        .unwrap();
+
+        let loaded = load(&base);
+
+        assert_eq!(loaded.libraries[0].sounds.len(), 1);
+        assert_eq!(loaded.libraries[0].sounds[0].name, "kept");
+        // settings.json did not exist, so it comes from defaults, not the import.
+        assert!(
+            !settings_path(&base).exists(),
+            "an import would have written settings.json over the board"
+        );
+        assert_eq!(
+            loaded.settings.theme,
+            Settings::default().theme,
+            "the legacy theme must not be imported"
+        );
+        // The legacy file is left for a user who still wants it.
+        assert!(base.join(crate::model::CONFIG_FILE).exists());
+        assert!(!base.join("sounddeck.v1.json.bak").exists());
     }
 
     #[test]

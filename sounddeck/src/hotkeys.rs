@@ -46,6 +46,15 @@ const VK_INSERT: u32 = 0x2D;
 const VK_DELETE: u32 = 0x2E;
 const VK_LWIN: u32 = 0x5B;
 const VK_RWIN: u32 = 0x5C;
+/// `VK_NUMPAD0`; `VK_NUMPAD0..=VK_NUMPAD9` are contiguous, so the table uses
+/// `VK_NUMPAD0 + n`. The operators sit above them; 0x6C is the locale separator
+/// key, which is deliberately left out.
+const VK_NUMPAD0: u32 = 0x60;
+const VK_NUMPAD_MULTIPLY: u32 = 0x6A;
+const VK_NUMPAD_ADD: u32 = 0x6B;
+const VK_NUMPAD_SUBTRACT: u32 = 0x6D;
+const VK_NUMPAD_DECIMAL: u32 = 0x6E;
+const VK_NUMPAD_DIVIDE: u32 = 0x6F;
 /// `VK_F1`; `VK_F1..=VK_F24` are contiguous, so the table uses `VK_F1 + n`.
 const VK_F1: u32 = 0x70;
 const VK_LSHIFT: u32 = 0xA0;
@@ -273,6 +282,24 @@ const KEYS: &[KeySpec] = &[
     KeySpec::new("X", b'X' as u32, &[egui::Key::X]),
     KeySpec::new("Y", b'Y' as u32, &[egui::Key::Y]),
     KeySpec::new("Z", b'Z' as u32, &[egui::Key::Z]),
+    // Numpad. egui has one key per character, so the numpad arrives as `Num0..=Num9`
+    // exactly like the digit row and none of these may claim an egui key: the
+    // capture path reads the physical key instead (`capture_vk`).
+    KeySpec::new("NumPad0", VK_NUMPAD0, &[]),
+    KeySpec::new("NumPad1", VK_NUMPAD0 + 1, &[]),
+    KeySpec::new("NumPad2", VK_NUMPAD0 + 2, &[]),
+    KeySpec::new("NumPad3", VK_NUMPAD0 + 3, &[]),
+    KeySpec::new("NumPad4", VK_NUMPAD0 + 4, &[]),
+    KeySpec::new("NumPad5", VK_NUMPAD0 + 5, &[]),
+    KeySpec::new("NumPad6", VK_NUMPAD0 + 6, &[]),
+    KeySpec::new("NumPad7", VK_NUMPAD0 + 7, &[]),
+    KeySpec::new("NumPad8", VK_NUMPAD0 + 8, &[]),
+    KeySpec::new("NumPad9", VK_NUMPAD0 + 9, &[]),
+    KeySpec::new("NumPadMultiply", VK_NUMPAD_MULTIPLY, &[]),
+    KeySpec::new("NumPadAdd", VK_NUMPAD_ADD, &[]),
+    KeySpec::new("NumPadSubtract", VK_NUMPAD_SUBTRACT, &[]),
+    KeySpec::new("NumPadDecimal", VK_NUMPAD_DECIMAL, &[]),
+    KeySpec::new("NumPadDivide", VK_NUMPAD_DIVIDE, &[]),
     // Function keys, `VK_F1..=VK_F24`.
     KeySpec::new("F1", VK_F1, &[egui::Key::F1]),
     KeySpec::new("F2", VK_F1 + 1, &[egui::Key::F2]),
@@ -323,6 +350,28 @@ fn vk_from_egui(key: egui::Key) -> Option<u32> {
     KEYS.iter()
         .find(|spec| spec.egui.contains(&key))
         .map(|spec| spec.vk)
+}
+
+/// The numpad key that reports the same character as a digit-row key, `None` for
+/// every other key — so only the ten digits (the only ambiguous pair) consult the
+/// physical state during capture.
+fn numpad_sibling(vk: u32) -> Option<u32> {
+    let digit = vk.checked_sub(b'0' as u32)?;
+    if digit < 10 {
+        Some(VK_NUMPAD0 + digit)
+    } else {
+        None
+    }
+}
+
+/// The virtual key a captured egui press should store. egui cannot tell the two
+/// keyboards apart (`Num5` arrives for both), so a digit candidate is re-checked
+/// against the numpad's physical state — the same source `held_chord` reads for
+/// Win chords. `held` is a parameter so the choice itself stays testable.
+fn capture_vk(key: egui::Key, held: impl Fn(u32) -> bool) -> Option<u32> {
+    let vk = vk_from_egui(key)?;
+    let numpad = numpad_sibling(vk).filter(|numpad| held(*numpad));
+    Some(numpad.unwrap_or(vk))
 }
 
 // ---------------------------------------------------------------------------
@@ -431,12 +480,13 @@ fn mods_with_win(modifiers: &egui::Modifiers, win: bool) -> Mods {
 
 /// Assemble a chord from a key egui delivered, folding the physical Win state in
 /// (egui has no Win modifier bit, so a `Ctrl+Win+S` press arrives as `Ctrl+S`).
-/// The key is mapped through `KEYS` like every other capture. `win` is a
-/// parameter rather than a poll so the assembly itself stays testable.
+/// The key is mapped through `KEYS` like every other capture, and a digit resolves
+/// to the numpad key when that is the one physically down. `win` is a parameter
+/// rather than a poll so the assembly itself stays testable.
 pub fn chord_from_egui(key: egui::Key, modifiers: &egui::Modifiers, win: bool) -> Option<Hotkey> {
     Some(Hotkey {
         mods: mods_with_win(modifiers, win),
-        vk: vk_from_egui(key)?,
+        vk: capture_vk(key, numpad_held)?,
     })
 }
 
@@ -512,6 +562,20 @@ fn win_key_held() -> bool {
 
 #[cfg(not(windows))]
 fn win_key_held() -> bool {
+    false
+}
+
+/// Physical state of one numpad key during capture. Separate from `win_key_held`
+/// only because the question is "is this exact key down", not "is Win down".
+#[cfg(windows)]
+fn numpad_held(vk: u32) -> bool {
+    // SAFETY: `GetAsyncKeyState` accepts any virtual-key code and only reports
+    // key state, so it has no preconditions to violate.
+    unsafe { win::key_down(vk as i32) }
+}
+
+#[cfg(not(windows))]
+fn numpad_held(_vk: u32) -> bool {
     false
 }
 
@@ -1515,6 +1579,66 @@ mod tests {
     }
 
     #[test]
+    fn numpad_keys_parse_and_display_as_themselves() {
+        for (text, vk) in [
+            ("NumPad0", VK_NUMPAD0),
+            ("NumPad5", VK_NUMPAD0 + 5),
+            ("NumPad9", VK_NUMPAD0 + 9),
+            ("NumPadMultiply", VK_NUMPAD_MULTIPLY),
+            ("NumPadAdd", VK_NUMPAD_ADD),
+            ("NumPadSubtract", VK_NUMPAD_SUBTRACT),
+            ("NumPadDecimal", VK_NUMPAD_DECIMAL),
+            ("NumPadDivide", VK_NUMPAD_DIVIDE),
+            ("Ctrl+NumPadAdd", VK_NUMPAD_ADD),
+        ] {
+            let parsed = hotkey(text);
+            assert_eq!(parsed.vk, vk, "{text}");
+            assert_eq!(parsed.label(), text, "{text}");
+            assert_eq!(Hotkey::parse(&parsed.label()), Ok(parsed), "{text}");
+        }
+        // A numpad key is its own binding: it never shares the digit row's key.
+        assert_ne!(hotkey("NumPad5").vk, hotkey("5").vk);
+    }
+
+    #[test]
+    fn numpad_keys_claim_no_egui_key_when_captured() {
+        // egui reports `Num5` for both keyboards, so a numpad entry that claimed an
+        // egui key would silently steal the digit row. The capture path resolves
+        // the physical state instead (`capture_vk`).
+        let in_numpad_range = |vk: u32| (VK_NUMPAD0..=VK_NUMPAD_DIVIDE).contains(&vk);
+        let mut found = 0;
+        for spec in KEYS {
+            if !in_numpad_range(spec.vk) {
+                continue;
+            }
+            assert!(spec.egui.is_empty(), "{} claims an egui key", spec.name);
+            found += 1;
+        }
+        assert_eq!(found, 15);
+    }
+
+    #[test]
+    fn capture_prefers_the_numpad_key_when_it_is_physically_down() {
+        for (key, digit) in [
+            (egui::Key::Num0, b'0' as u32),
+            (egui::Key::Num5, b'5' as u32),
+            (egui::Key::Num9, b'9' as u32),
+        ] {
+            let numpad = numpad_sibling(digit).unwrap_or_else(|| panic!("{digit:#X}"));
+            assert_eq!(capture_vk(key, |vk| vk == numpad), Some(numpad), "{key:?}");
+            // Digit row press: the numpad is not down, so the digit is kept.
+            assert_eq!(capture_vk(key, |_| false), Some(digit), "{key:?}");
+            // The digit-row mapping itself never changes.
+            assert_eq!(vk_from_egui(key), Some(digit), "{key:?}");
+        }
+        // Only digits are ambiguous: no other key consults the numpad state.
+        assert_eq!(numpad_sibling(b'S' as u32), None);
+        assert_eq!(numpad_sibling(VK_NUMPAD0 + 5), None);
+        assert_eq!(capture_vk(egui::Key::S, |_| true), Some(b'S' as u32));
+        assert_eq!(capture_vk(egui::Key::Copy, |_| true), None);
+    }
+
+    #[test]
     fn capture_keeps_the_win_modifier() {
         let ctrl = egui::Modifiers {
             ctrl: true,
@@ -1738,5 +1862,25 @@ mod tests {
             ..Mods::default()
         };
         assert_eq!(find_binding(&bindings, ctrl, b'T' as u32), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_binding_sees_a_numpad_key_the_hook_reports() {
+        // The hook reports `KBDLLHOOKSTRUCT.vkCode`, so the numpad reaches it as
+        // its own virtual key and must match a `NumPad5` binding.
+        let numpad_five = hotkey("NumPad5");
+        let bindings = vec![(numpad_five, 4)];
+        assert_eq!(
+            find_binding(&bindings, Mods::default(), VK_NUMPAD0 + 5),
+            Some(4)
+        );
+        // The digit row stays a different key: no cross-triggering either way.
+        assert_eq!(find_binding(&bindings, Mods::default(), b'5' as u32), None);
+        let digit_row = vec![(hotkey("5"), 9)];
+        assert_eq!(
+            find_binding(&digit_row, Mods::default(), VK_NUMPAD0 + 5),
+            None
+        );
     }
 }

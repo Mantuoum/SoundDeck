@@ -13,7 +13,14 @@ pub const RANGE_DB: f32 = 60.0;
 /// One wheel notch moves the slider by this fraction of the track.
 const WHEEL_STEP: f32 = 0.03;
 
-/// Wheel deltas at or below this are noise, not a notch.
+/// Points in one wheel notch as egui reports them (`smooth_scroll_delta`):
+/// winit turns WM_MOUSEWHEEL's 120 into one line, and egui multiplies lines by
+/// `InputOptions::line_scroll_speed` (40 points on native). egui spreads a notch
+/// over the following frames, but the tail sums back to those 40 points, so a
+/// step scaled by the fraction of a notch totals exactly one step.
+const WHEEL_NOTCH_POINTS: f32 = 40.0;
+
+/// Wheel movement at or below this many points is noise, not a gesture.
 const WHEEL_DEADZONE: f32 = 0.01;
 
 /// Inset of the track from the bar's left edge. The bar draws no glyph, so the
@@ -80,13 +87,16 @@ fn track_rect(rect: Rect, compact: bool) -> Rect {
     )
 }
 
-/// Slider position after one wheel notch, or `None` when the scroll is noise.
-/// Saturates at both ends of the track.
+/// Slider position after the wheel reported `scroll` points, or `None` when the
+/// scroll is noise. The step is proportional to the delta — a full notch is one
+/// step — and capped at one step per frame so a single huge delta cannot jump
+/// the track. Saturates at both ends.
 fn wheel_step(position: f32, scroll: f32) -> Option<f32> {
     if !scroll.is_finite() || scroll.abs() <= WHEEL_DEADZONE {
         return None;
     }
-    Some((position + WHEEL_STEP * scroll.signum()).clamp(0.0, 1.0))
+    let notches = (scroll / WHEEL_NOTCH_POINTS).clamp(-1.0, 1.0);
+    Some((position + WHEEL_STEP * notches).clamp(0.0, 1.0))
 }
 
 /// Slim volume bar used by sound cards, list rows, the loop card and Settings.
@@ -138,17 +148,14 @@ pub fn bar(
         }
     } else if response.hovered() {
         // Consume the wheel on *every* frame the pointer is over the bar, not
-        // only on the frame that carried the event. egui 0.31 feeds a notched
-        // wheel into `unprocessed_scroll_delta` and re-emits a fraction of it as
-        // `smooth_scroll_delta` over the following frames
-        // (`input_state::begin_pass`); `ScrollArea::end` reads that field after
-        // its children painted. Clearing only the event frame left the leftover
-        // smoothing to scroll the page a few frames later.
+        // only on the frame that carried the event: egui 0.37 keeps the rest of
+        // a notch in `WheelState::unprocessed_wheel_delta` and re-emits a
+        // fraction of it as `smooth_scroll_delta` over the following frames
+        // (`input_state::begin_pass` → `wheel_state::after_events`), and
+        // `ScrollArea::end` reads that field after its children painted. One
+        // clear per frame, so the page never scrolls under a hovered bar.
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        ui.input_mut(|i| {
-            i.smooth_scroll_delta = Vec2::ZERO;
-            i.smooth_scroll_delta = Vec2::ZERO;
-        });
+        ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
         if let Some(target) = wheel_step(position, scroll) {
             on_change(from_position(target));
         }
@@ -225,18 +232,51 @@ mod tests {
 
     #[test]
     fn wheel_step_should_move_three_percent_per_notch() {
-        let up = wheel_step(0.5, 1.0).expect("a notch changes the position");
-        let down = wheel_step(0.5, -1.0).expect("a notch changes the position");
+        let up = wheel_step(0.5, WHEEL_NOTCH_POINTS).expect("a notch changes the position");
+        let down = wheel_step(0.5, -WHEEL_NOTCH_POINTS).expect("a notch changes the position");
+        assert!((up - 0.53).abs() < 1e-6, "{up}");
+        assert!((down - 0.47).abs() < 1e-6, "{down}");
+    }
+
+    /// One notch arrives as a tail of fractions, not as one number: egui 0.37's
+    /// `wheel_state::after_events` applies `t = 1 - 0.1^(dt/0.1)` of what is
+    /// left (≈ 0.319 per frame at 60 fps) and flushes the last sub-point residue
+    /// whole. Feeding that tail must total ONE step — applying a full step to
+    /// every frame of it is what made one notch jump ten.
+    #[test]
+    fn wheel_step_should_sum_to_one_step_across_a_notch_tail() {
+        let per_frame = 0.318_708;
+        let mut scroll = WHEEL_NOTCH_POINTS;
+        let mut position = 0.5;
+        while scroll >= 1.0 {
+            let frame = scroll * per_frame;
+            scroll -= frame;
+            position = wheel_step(position, frame).expect("every frame carries scroll");
+        }
+        position = wheel_step(position, scroll).expect("the residue is a real delta");
+        assert!(
+            (position - 0.53).abs() < 1e-4,
+            "one notch totals one step: {position}"
+        );
+    }
+
+    /// A delta bigger than a notch in one frame (a flicked trackpad) is still one
+    /// step: the change never outruns the value the user is looking at.
+    #[test]
+    fn wheel_step_should_never_exceed_one_step_per_frame() {
+        let flick = WHEEL_NOTCH_POINTS * 5.0;
+        let up = wheel_step(0.5, flick).expect("a flick moves the position");
+        let down = wheel_step(0.5, -flick).expect("a flick moves the position");
         assert!((up - 0.53).abs() < 1e-6, "{up}");
         assert!((down - 0.47).abs() < 1e-6, "{down}");
     }
 
     #[test]
     fn wheel_step_should_clamp_at_the_track_ends() {
-        assert_eq!(wheel_step(0.99, 1.0), Some(1.0));
-        assert_eq!(wheel_step(0.01, -1.0), Some(0.0));
-        assert_eq!(wheel_step(1.0, 1.0), Some(1.0));
-        assert_eq!(wheel_step(0.0, -1.0), Some(0.0));
+        assert_eq!(wheel_step(0.99, WHEEL_NOTCH_POINTS), Some(1.0));
+        assert_eq!(wheel_step(0.01, -WHEEL_NOTCH_POINTS), Some(0.0));
+        assert_eq!(wheel_step(1.0, WHEEL_NOTCH_POINTS), Some(1.0));
+        assert_eq!(wheel_step(0.0, -WHEEL_NOTCH_POINTS), Some(0.0));
     }
 
     #[test]

@@ -455,8 +455,8 @@ impl Engine {
     pub fn new(monitor_volume: f32, cable_volume: f32, master_gain_db: f32) -> Self {
         let mixer = Arc::new(Mutex::new(Mixer {
             voices: Vec::new(),
-            monitor_gain: monitor_volume.clamp(0.0, 1.0),
-            cable_gain: cable_volume.clamp(0.0, 1.0),
+            monitor_gain: sanitize_unit(monitor_volume),
+            cable_gain: sanitize_unit(cable_volume),
             master_gain: db_to_gain(master_gain_db),
             loop_rx: None,
             loop_chunk: Vec::new(),
@@ -741,8 +741,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops the loop immediately. Dropping the receiver unblocks the decoder
-    /// even if it is parked in `send`, so the join is bounded.
+    /// Stops the loop immediately. Dropping the receiver unblocks a decoder that
+    /// is parked in `send`, so the join is bounded by that in-flight blocking
+    /// send — but a decoder parked inside a file read (a dead network share)
+    /// can still delay it by the OS I/O timeout, and this runs on the UI thread
+    /// and at quit.
     ///
     /// Poison-tolerant on purpose: a panicked mixer must not leave the receiver
     /// in place, because the decoder would then block in `send` forever and the
@@ -768,7 +771,7 @@ impl Engine {
 
     pub fn set_loop_volume(&self, volume: f32) {
         if let Ok(mut mixer) = self.mixer.lock() {
-            mixer.loop_gain = volume.clamp(0.0, 1.0);
+            mixer.loop_gain = sanitize_unit(volume);
         }
     }
 
@@ -842,9 +845,10 @@ impl Engine {
 
     pub fn set_master(&self, slot: Slot, volume: f32) {
         if let Ok(mut mixer) = self.mixer.lock() {
+            let volume = sanitize_unit(volume);
             match slot {
-                Slot::Monitor => mixer.monitor_gain = volume.clamp(0.0, 1.0),
-                Slot::Cable => mixer.cable_gain = volume.clamp(0.0, 1.0),
+                Slot::Monitor => mixer.monitor_gain = volume,
+                Slot::Cable => mixer.cable_gain = volume,
             }
         }
     }
@@ -943,7 +947,13 @@ fn apply_master_gain(buf: &mut [f32], gain: f32) {
 }
 
 fn db_to_gain(db: f32) -> f32 {
-    10.0f32.powf(db.clamp(-60.0, 12.0) / 20.0)
+    if db.is_finite() {
+        10.0f32.powf(db.clamp(-60.0, 12.0) / 20.0)
+    } else {
+        // Unity: a non-finite dB from a hand-edited file must not turn the
+        // master stage into silence or NaN.
+        1.0
+    }
 }
 
 /// A stored trim clamped to [`SOUND_GAIN_MIN_DB`]..=[`SOUND_GAIN_MAX_DB`], with
@@ -967,12 +977,7 @@ pub fn clamp_gain_db(gain_db: f32) -> f32 {
 /// may multiply the two (FR-5.3.17). The result can exceed `1.0` for a boosted
 /// sound; the master stage clips the mix back to full scale.
 pub fn effective_gain(volume: f32, gain_db: f32) -> f32 {
-    let volume = if volume.is_finite() {
-        volume.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    volume * db_to_gain(clamp_gain_db(gain_db))
+    sanitize_unit(volume) * db_to_gain(clamp_gain_db(gain_db))
 }
 
 /// A voice gain the mixer can multiply with: never negative, never NaN. Values
@@ -981,6 +986,16 @@ pub fn effective_gain(volume: f32, gain_db: f32) -> f32 {
 fn sanitize_gain(gain: f32) -> f32 {
     if gain.is_finite() {
         gain.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// A 0..=1 level (output volume, loop volume) the mixer can multiply with.
+/// `clamp` alone lets `NaN` through, which would poison the ring.
+fn sanitize_unit(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
     } else {
         0.0
     }
@@ -1585,6 +1600,41 @@ mod loop_tests {
         assert_eq!(sanitize_gain(-1.0), 0.0);
         assert_eq!(sanitize_gain(f32::NAN), 0.0);
         assert_eq!(sanitize_gain(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn unit_levels_clamp_and_never_let_nan_through() {
+        assert_eq!(sanitize_unit(0.5), 0.5);
+        assert_eq!(sanitize_unit(1.5), 1.0);
+        assert_eq!(sanitize_unit(-0.5), 0.0);
+        assert_eq!(sanitize_unit(f32::NAN), 0.0);
+        assert_eq!(sanitize_unit(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_unit(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn a_non_finite_master_level_silences_the_slot() {
+        let engine = Engine::new(1.0, 1.0, 0.0);
+        engine.set_master(Slot::Monitor, f32::NAN);
+        engine.set_master(Slot::Cable, f32::INFINITY);
+        engine.set_loop_volume(f32::NAN);
+
+        let mixer = engine.mixer.lock().unwrap_or_else(|err| err.into_inner());
+        assert_eq!(mixer.monitor_gain, 0.0);
+        assert_eq!(mixer.cable_gain, 0.0);
+        assert_eq!(mixer.loop_gain, 0.0);
+    }
+
+    #[test]
+    fn db_to_gain_is_unity_when_the_db_is_not_finite() {
+        // A hand-edited settings file must not make the master stage silent (or
+        // NaN) just because the dB value was junk.
+        assert_eq!(db_to_gain(f32::NAN), 1.0);
+        assert_eq!(db_to_gain(f32::INFINITY), 1.0);
+        assert_eq!(db_to_gain(f32::NEG_INFINITY), 1.0);
+        assert!((db_to_gain(0.0) - 1.0).abs() < 1e-6);
+        // The range clamp still holds for finite values.
+        assert!((db_to_gain(99.0) - db_to_gain(12.0)).abs() < 1e-6);
     }
 
     #[test]

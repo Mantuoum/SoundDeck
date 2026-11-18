@@ -33,7 +33,7 @@ impl StereoResampler {
     }
 
     pub fn push(&mut self, src: &[f32]) -> Vec<f32> {
-        if src.is_empty() || self.rate == 0 || self.channels == 0 {
+        if src.is_empty() || !self.can_render() {
             return Vec::new();
         }
         if self.rate == SAMPLE_RATE && self.channels == CHANNELS {
@@ -50,7 +50,16 @@ impl StereoResampler {
         self.render(true)
     }
 
+    /// A stream with no rate or no channels cannot form frames; `render` divides
+    /// by the channel count, so both entry points must refuse to divide.
+    fn can_render(&self) -> bool {
+        self.rate != 0 && self.channels != 0
+    }
+
     fn render(&mut self, finish: bool) -> Vec<f32> {
+        if !self.can_render() {
+            return Vec::new();
+        }
         let channels = self.channels;
         let step = self.rate as f64 / SAMPLE_RATE as f64;
         // Whole frames only: a partial trailing frame cannot be indexed.
@@ -227,5 +236,20 @@ mod tests {
         let mut r = StereoResampler::new(22_050, 2);
         r.start = 10;
         assert!(r.finish().is_empty());
+    }
+
+    #[test]
+    fn a_degenerate_stream_renders_nothing() {
+        // A zero channel count would divide by zero in `render`, so both entry
+        // points must bail out before it can happen.
+        let mut no_channels = StereoResampler::new(44_100, 0);
+        assert!(no_channels.push(&[0.5, 0.5]).is_empty());
+        assert!(no_channels.finish().is_empty());
+
+        // A zero rate must not accumulate `pending` either.
+        let mut no_rate = StereoResampler::new(0, 2);
+        assert!(no_rate.push(&[0.5, 0.5]).is_empty());
+        assert!(no_rate.finish().is_empty());
+        assert!(no_rate.pending.is_empty());
     }
 }

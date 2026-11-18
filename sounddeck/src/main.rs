@@ -97,8 +97,38 @@ fn lower_process_priority() {
     }
 }
 
+/// A crash loop must not fill the disk: past this size the log restarts from an
+/// empty file (one crash record is far shorter).
+const CRASH_LOG_LIMIT: u64 = 64 * 1024;
+
+/// Append one panic record to `path`, starting a fresh file once it passes
+/// `CRASH_LOG_LIMIT`. Returns `false` when the file could not be opened or
+/// written, so the caller can retry at another location instead of dropping the
+/// report — a read-only app folder (USB stick, Program Files) is the common case.
+fn append_crash_line(path: &std::path::Path, line: &str) -> bool {
+    let too_big = std::fs::metadata(path)
+        .map(|meta| meta.len() > CRASH_LOG_LIMIT)
+        .unwrap_or(false);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if too_big {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(line.as_bytes()).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
 /// `panic = "abort"` means a panic is a process kill with no console and no
-/// unwinding. Write the reason next to the executable so it can be reported.
+/// unwinding. Write the reason next to the executable so it can be reported; when
+/// that folder is not writable, write it to `%TEMP%` instead (where `--stats`
+/// already reports) rather than losing it.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
@@ -126,21 +156,27 @@ fn install_panic_hook() {
             .unwrap_or(0);
         let line = format!("[unix {stamp}] thread={name} {payload} at {location}\n");
 
-        let path = model::app_dir().join("crash.log");
-        let too_big = std::fs::metadata(&path)
-            .map(|meta| meta.len() > 64 * 1024)
-            .unwrap_or(false);
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).write(true);
-        if too_big {
-            options.truncate(true);
+        let primary = model::app_dir().join("crash.log");
+        if append_crash_line(&primary, &line) {
+            return;
+        }
+        let fallback = std::env::temp_dir().join("sounddeck-crash.log");
+        // Only the first record has to say where the log came from, so a report
+        // copied out of `%TEMP%` still names the app folder that failed.
+        let first_record = std::fs::metadata(&fallback)
+            .map(|meta| meta.len() == 0)
+            .unwrap_or(true);
+        let line = if first_record {
+            format!(
+                "the app folder log {} was not writable\n{line}",
+                primary.display()
+            )
         } else {
-            options.append(true);
-        }
-        if let Ok(mut file) = options.open(&path) {
-            use std::io::Write;
-            let _ = file.write_all(line.as_bytes());
-        }
+            line
+        };
+        // The process is already aborting, so a failure here has nowhere left to
+        // be reported.
+        append_crash_line(&fallback, &line);
     }));
 }
 
@@ -306,4 +342,34 @@ fn run_diag() -> Result<(), String> {
     }
     println!("diag OK");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_crash_line, CRASH_LOG_LIMIT};
+
+    #[test]
+    fn append_crash_line_restarts_the_log_once_it_passes_the_limit() {
+        let path = std::env::temp_dir().join(format!("sounddeck-crash-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(append_crash_line(&path, "first\n"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+
+        // A crash loop must not grow the file without bound: the oversized log
+        // restarts from the newest record.
+        std::fs::write(&path, vec![b'x'; CRASH_LOG_LIMIT as usize + 1]).unwrap();
+        assert!(append_crash_line(&path, "second\n"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn append_crash_line_reports_failure_when_the_folder_is_missing() {
+        // This is the read-only-app-folder case in miniature: the caller must hear
+        // about it, because it then retries in `%TEMP%`.
+        let path = std::env::temp_dir()
+            .join("sounddeck-crash-missing-folder")
+            .join("crash.log");
+        assert!(!append_crash_line(&path, "line\n"));
+    }
 }

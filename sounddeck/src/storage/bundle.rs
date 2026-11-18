@@ -7,7 +7,7 @@
 //! serializer), so export → import restores the board a plain file copy would.
 //! Audio files are references and are never copied into the bundle (FR-5.3.14).
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,8 @@ pub enum BundleError {
     Foreign,
     /// Written by a newer SoundDeck.
     Newer(u32),
+    /// A referenced sound file would climb out of the app folder.
+    EscapingPath(String),
 }
 
 impl BundleError {
@@ -49,8 +51,23 @@ impl BundleError {
                 "That configuration is from a newer SoundDeck (bundle {version}); \
                  update SoundDeck to import it."
             ),
+            Self::EscapingPath(path) => format!(
+                "That configuration points outside the app folder ({path}); import refused."
+            ),
         }
     }
+}
+
+/// A relative path may not contain `..`: a bundle would otherwise plant sounds
+/// anywhere on the disk. Absolute paths stay allowed (audio outside the app
+/// folder is legitimate).
+fn escapes_app_folder(path: &str) -> bool {
+    let path = Path::new(path.trim());
+    if path.is_absolute() {
+        return false;
+    }
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
 }
 
 /// The bundle as written: the config shapes plus the stamps. Borrowed, so an
@@ -118,6 +135,17 @@ pub fn parse(text: &str) -> Result<Bundle, BundleError> {
     settings.normalize();
     libraries.normalize();
     fix_active_library(&mut settings, &libraries.libraries);
+
+    // Checked after normalization, which never rewrites a path.
+    if let Some(path) = libraries
+        .libraries
+        .iter()
+        .flat_map(|library| library.sounds.iter())
+        .map(|sound| sound.path.as_str())
+        .find(|path| escapes_app_folder(path))
+    {
+        return Err(BundleError::EscapingPath(path.to_string()));
+    }
 
     Ok(Bundle {
         settings,
@@ -255,6 +283,34 @@ mod tests {
         assert_eq!(bundle.settings.active_library, 4);
         assert_eq!(bundle.settings.master_gain_db, 12.0);
         assert_eq!(bundle.libraries.len(), 1);
+    }
+
+    /// A relative path may not climb out of the portable folder; an absolute one
+    /// is the supported way to reference audio that lives elsewhere.
+    #[test]
+    fn a_bundle_path_that_climbs_out_of_the_app_folder_is_refused() {
+        let bundle = |path: &str| {
+            format!(
+                "{{\"app\": \"sounddeck\", \"bundle\": {BUNDLE_VERSION}, \"settings\": {{}}, \
+                  \"libraries\": {{\"libraries\": [{{\"id\": 1, \"name\": \"Main\", \
+                  \"sounds\": [{{\"id\": 1, \"name\": \"x\", \"path\": \"{path}\"}}]}}]}}}}"
+            )
+        };
+
+        assert_eq!(
+            parse(&bundle("../../Windows/System32/beep.wav")).err(),
+            Some(BundleError::EscapingPath(
+                "../../Windows/System32/beep.wav".into()
+            ))
+        );
+        assert!(BundleError::EscapingPath("../../x.wav".into())
+            .message()
+            .contains("outside the app folder"));
+
+        // Inside the folder, and an absolute path, both import.
+        assert!(parse(&bundle("audio/inner.wav")).is_ok());
+        assert!(parse(&bundle("audio\\\\..\\\\inner.wav")).is_err());
+        assert!(parse(&bundle("C:\\\\Music\\\\elsewhere.wav")).is_ok());
     }
 
     #[test]

@@ -547,12 +547,13 @@ unsafe fn write_output(format: &Format, stereo: &[f32], frames: usize, dst: *mut
                     target.write(raw[0]);
                     target.add(1).write(raw[1]);
                     target.add(2).write(raw[2]);
-                    // A 24-in-32 container leaves pad bytes: clear them instead
-                    // of handing the driver whatever the buffer held.
-                    for pad in 3..bytes {
-                        target.add(pad).write(0);
-                    }
                 }
+            }
+            // A container wider than the sample (16-in-32, 24-in-32) leaves pad
+            // bytes: clear them instead of handing the driver whatever the buffer
+            // held.
+            for pad in format.kind.sample_bytes()..bytes {
+                target.add(pad).write(0);
             }
         }
     }
@@ -642,6 +643,48 @@ mod tests {
         let left = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let right = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         assert_eq!((left, right), (0.25, -0.75));
+    }
+
+    /// Runs `write_output` over one frame into a buffer pre-filled with garbage,
+    /// so any byte it failed to write is obvious.
+    fn render_frame_over_garbage(format: &Format, left: f32, right: f32) -> Vec<u8> {
+        let mut buffer = vec![0xABu8; format.block_align];
+        // SAFETY: `buffer` is exactly one frame (`block_align` bytes) and
+        // `write_output` only writes inside that frame.
+        unsafe { write_output(format, &[left, right], 1, buffer.as_mut_ptr()) };
+        buffer
+    }
+
+    #[test]
+    fn a_16_bit_sample_in_a_wider_container_clears_its_pad_bytes() {
+        // 16-in-32: a stride of 4 bytes leaves two pad bytes per sample.
+        let format = Format {
+            channels: 2,
+            rate: SAMPLE_RATE,
+            block_align: 8,
+            bytes_per_sample: 4,
+            kind: SampleKind::I16,
+        };
+        let bytes = render_frame_over_garbage(&format, 0.5, -0.5);
+        assert_eq!(i16_at(&bytes, 0), 16_384);
+        assert_eq!((bytes[2], bytes[3]), (0, 0), "left pad bytes not cleared");
+        assert_eq!(i16_at(&bytes, 2), -16_384);
+        assert_eq!((bytes[6], bytes[7]), (0, 0), "right pad bytes not cleared");
+    }
+
+    #[test]
+    fn a_24_bit_sample_in_a_wider_container_clears_its_pad_byte() {
+        let format = Format {
+            channels: 1,
+            rate: SAMPLE_RATE,
+            block_align: 4,
+            bytes_per_sample: 4,
+            kind: SampleKind::I24,
+        };
+        let bytes = render_frame_over_garbage(&format, 0.5, 0.5);
+        let sample = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+        assert_eq!(sample, (I24_MAX as f64 * 0.5).round() as i32);
+        assert_eq!(bytes[3], 0, "the pad byte must be cleared");
     }
 
     fn wave_format(channels: u16, bits: u16, block_align: u16) -> WAVEFORMATEX {

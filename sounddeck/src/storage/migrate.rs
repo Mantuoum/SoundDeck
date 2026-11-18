@@ -222,8 +222,9 @@ pub fn import(base: &Path, warnings: &mut Vec<String>) -> Option<Loaded> {
     let libraries_path = super::libraries_path(base);
     let settings_path = super::settings_path(base);
 
-    // Write libraries first. Settings is the "migration finished" marker, so a
-    // partial write re-runs the import next launch instead of losing data.
+    // Write libraries first, so a partial write never leaves an empty board;
+    // `load` only imports while neither new file exists (a half-written board
+    // is the newer data and is never rotated away).
     if let Err(err) = save_libraries(&libraries_path, &file.libraries) {
         warnings.push(format!(
             "Could not import libraries into config/libraries.json: {err}"

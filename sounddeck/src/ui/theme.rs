@@ -2,7 +2,8 @@
 //!
 //! **Contract** (the one thing that keeps going wrong): a theme lives in
 //! `config/themes/<id>.json`; the **file stem is the id** — the key
-//! `settings.json` stores and every lookup matches — and the `"name"` field is
+//! `settings.json` stores and every lookup matches, case-insensitively because
+//! Windows file names are (see [`same_id`]) — and the `"name"` field is
 //! the display **name**. So renaming the file renames the theme: an id the
 //! settings still point at no longer exists, and [`set_theme`] falls back to
 //! Graphite **and says so** in its warnings instead of silently swapping the
@@ -34,6 +35,10 @@ use super::theme_file;
 
 pub const UI_FONT: &str = "satoshi";
 pub const UI_FONT_MEDIUM: &str = "satoshi-medium";
+
+/// The default theme's id: the fallback, the seeded file and the one id the
+/// registry guarantees is present.
+pub(crate) const GRAPHITE_ID: &str = "graphite";
 
 /// Corner-radius scale. Every rounded surface in the app picks one of these
 /// so controls, cards and popups stay visually consistent.
@@ -72,6 +77,12 @@ pub struct ThemeEntry {
     pub id: String,
     pub name: String,
     pub palette: Palette,
+}
+
+/// The theme-id comparison: Windows file names are case-insensitive, so a stem
+/// the user re-capitalised (`Graphite.json`) still names the same theme.
+pub fn same_id(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// The palette on screen and the id it was resolved from. Keeping the id next
@@ -181,7 +192,7 @@ fn publish(id: &str, palette: Palette) {
 /// names the ids that do exist. Never silent — a silent swap is what makes a
 /// user's edits look like they did not apply.
 fn resolve(id: &str, themes: &[ThemeEntry]) -> (Palette, Vec<String>) {
-    match themes.iter().find(|theme| theme.id == id) {
+    match themes.iter().find(|theme| same_id(&theme.id, id)) {
         Some(theme) => (theme.palette, Vec::new()),
         None => (
             theme_defaults::graphite(),
@@ -466,17 +477,17 @@ pub(crate) fn reload_from(dir: &Path) -> Vec<String> {
     if files.is_empty() {
         // Missing or unwritable folder: keep the built-in list working.
         entries = embedded_entries();
-    } else if !entries.iter().any(|theme| theme.id == "graphite") {
+    } else if !entries.iter().any(|theme| same_id(&theme.id, GRAPHITE_ID)) {
         entries.push(ThemeEntry {
-            id: "graphite".into(),
+            id: GRAPHITE_ID.into(),
             name: "Graphite".into(),
             palette: fallback,
         });
     }
 
     entries.sort_by(|a, b| {
-        (a.id != "graphite", a.name.to_lowercase())
-            .cmp(&(b.id != "graphite", b.name.to_lowercase()))
+        (!same_id(&a.id, GRAPHITE_ID), a.name.to_lowercase())
+            .cmp(&(!same_id(&b.id, GRAPHITE_ID), b.name.to_lowercase()))
     });
 
     *write_lock(themes_lock()) = entries;
@@ -946,6 +957,49 @@ mod tests {
         let parsed = theme_file::parse("graphite", &text, &theme_defaults::graphite())
             .expect("seeded file parses");
         assert_eq!(parsed.palette, theme_defaults::graphite());
+    }
+
+    /// The id is the file stem, and Windows file names are case-insensitive: a
+    /// stored lowercase id must still resolve a re-capitalised `Graphite.json`
+    /// instead of warning forever and "correcting" the id to one that is gone.
+    #[test]
+    fn resolve_should_match_theme_ids_case_insensitively() {
+        let mut marker = theme_defaults::graphite();
+        marker.bg = Color32::from_rgb(0x01, 0x02, 0x03);
+        let entry = ThemeEntry {
+            id: "Graphite".into(),
+            name: "Graphite".into(),
+            palette: marker,
+        };
+        let themes = [entry];
+
+        let (palette, warnings) = resolve("graphite", &themes);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(palette, marker, "the entry matched, not the fallback");
+        assert!(same_id("GRAPHITE", "graphite"));
+        assert!(!same_id("graphite", "graphite-2"));
+    }
+
+    /// A user `Graphite.json` *is* the seeded Graphite file (Windows names are
+    /// case-insensitive), so it must not get a second built-in entry beside it.
+    #[test]
+    fn reload_should_treat_a_capitalised_graphite_file_as_the_builtin_one() {
+        let _registry = registry_guard();
+        let dir = TempThemeDir::new("graphite-case");
+        let path = dir.path().join("Graphite.json");
+        write_theme(&path, "Graphite", &[("bg", "#010203")]);
+
+        reload_from(dir.path());
+
+        let ids: Vec<String> = available().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["Graphite".to_string()], "one entry: {ids:?}");
+        assert_eq!(
+            files_with_extension(dir.path(), theme_file::THEME_EXTENSION).len(),
+            1,
+            "seeding must not add a lowercase twin"
+        );
+        assert_eq!(set_theme("graphite"), Vec::<String>::new());
+        assert_eq!(palette().bg, Color32::from_rgb(0x01, 0x02, 0x03));
     }
 
     /// A pre-0.6 Markdown theme is converted once: the JSON becomes the live

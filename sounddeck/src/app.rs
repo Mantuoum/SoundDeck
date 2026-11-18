@@ -187,7 +187,8 @@ const METER_RELEASE_DB_PER_SEC: f32 = 24.0;
 const METER_PEAK_RELEASE_DB_PER_SEC: f32 = 18.0;
 const METER_PEAK_HOLD: Duration = Duration::from_millis(900);
 
-/// Hard cap on rendered search results; protects a pathological library.
+/// Hard cap on rendered search matches; protects a pathological library from an
+/// unbounded match list. The unfiltered board is never capped.
 const MAX_SEARCH_RESULTS: usize = 500;
 
 /// `ShellExecuteW`'s return value is a legacy error code, not a handle: any
@@ -264,7 +265,7 @@ pub struct Sound {
     pub path: PathBuf,
     pub hotkey: Option<Hotkey>,
     pub volume: f32,
-    /// Per-sound trim in dB on top of `volume`, −24..=+12 (FR-5.3.17).
+    /// Per-sound trim in dB on top of `volume`, −12..=+12 (FR-5.3.17).
     pub gain_db: f32,
     /// Only meaningful for sounds with a hotkey. Everything else always plays
     /// from disk.
@@ -309,42 +310,6 @@ struct StatusEntry {
     kind: StatusKind,
     text: String,
     at: Instant,
-}
-
-/// What the user has to know about one output slot beyond "ready": a
-/// substitution (the configured device is gone and another one is playing) or
-/// the engine's last failure. One array per slot, because the activity log
-/// reports one status per slot (FR-5.5.8).
-struct DeviceNote {
-    text: String,
-    kind: StatusKind,
-}
-
-impl DeviceNote {
-    fn warning(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            kind: StatusKind::Warning,
-        }
-    }
-
-    fn failure(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            kind: StatusKind::Error,
-        }
-    }
-
-    /// A start confirms the route works, so a failure clears — but a
-    /// substitution stays: audio is coming out of a device the user did not
-    /// choose, and that is still true once it is running.
-    fn cleared_by_start(self) -> Option<Self> {
-        if self.kind == StatusKind::Error {
-            None
-        } else {
-            Some(self)
-        }
-    }
 }
 
 /// Append one activity entry. A repeated message refreshes the newest entry
@@ -672,7 +637,6 @@ pub struct App {
     /// fallback when the configured device is gone.
     default_device: Option<String>,
     device_ready: [bool; 2],
-    device_note: [Option<DeviceNote>; 2],
     tray_available: bool,
     hidden: bool,
     /// Set when the window is restored from the tray so the OS-minimize
@@ -788,7 +752,9 @@ impl App {
         for warning in theme::install(&cc.egui_ctx, &cfg.theme) {
             push_status(StatusKind::Warning, warning);
         }
-        let theme_was_corrected = !theme::available().iter().any(|(id, _)| id == &cfg.theme);
+        let theme_was_corrected = !theme::available()
+            .iter()
+            .any(|(id, _)| theme::same_id(id, &cfg.theme));
         if theme_was_corrected {
             // `install` already fell back (and logged why); just persist the id in use.
             cfg.theme = "graphite".to_string();
@@ -901,7 +867,6 @@ impl App {
             devices,
             default_device,
             device_ready: [false, false],
-            device_note: [None, None],
             tray_available: false,
             hidden: false,
             restored_at: since(10),
@@ -1012,9 +977,9 @@ impl App {
                 }
                 PlaybackEvent::Refused { id, reason } => {
                     let label = self.sound_name(id);
-                    if let Some(sound) = self.sounds.iter_mut().find(|s| s.id == id) {
-                        sound.ram = false;
-                    }
+                    // `Sound::ram` is the user's stored preference and the card
+                    // already shows the refusal (`ram_chip`); flipping it here
+                    // would silently rewrite the setting.
                     // The refusal owns its wording (`policy::Refusal::message`);
                     // the board only supplies the name the user knows.
                     self.log(StatusKind::Warning, reason.message(&label));
@@ -1030,9 +995,6 @@ impl App {
             match event {
                 AudioEvent::DeviceStarted { slot, .. } => {
                     self.device_ready[slot.index()] = true;
-                    self.device_note[slot.index()] = self.device_note[slot.index()]
-                        .take()
-                        .and_then(DeviceNote::cleared_by_start);
                     ctx.request_repaint();
                 }
                 AudioEvent::DeviceError {
@@ -1041,7 +1003,6 @@ impl App {
                     message,
                 } => {
                     self.device_ready[slot.index()] = false;
-                    self.device_note[slot.index()] = Some(DeviceNote::failure(message.clone()));
                     self.log(
                         StatusKind::Error,
                         format!("{} device \"{name}\" failed: {message}", slot.label()),
@@ -1371,6 +1332,12 @@ impl App {
 
     fn play_sound(&mut self, id: u64) {
         self.selection.set_single(id);
+        self.play_focused(id);
+    }
+
+    /// The play half of `play_sound`, for a trigger that must leave the selection
+    /// alone (Space plays the focused sound without collapsing a multi-selection).
+    fn play_focused(&mut self, id: u64) {
         if self.playback.info(id).missing {
             self.log_missing_sound(id);
             return;
@@ -2072,6 +2039,27 @@ impl App {
             return;
         };
 
+        // Writing over settings.json/libraries.json would replace the file the app
+        // owns with a bundle it cannot load back.
+        let base = model::app_dir();
+        let target = canonical_key(&path);
+        let own_config = [
+            storage::settings_path(&base),
+            storage::libraries_path(&base),
+        ]
+        .iter()
+        .any(|own| canonical_key(own) == target);
+        if own_config {
+            self.log(
+                StatusKind::Warning,
+                format!(
+                    "Not exporting to {}: that is this app's own configuration",
+                    storage::io::file_label(&path)
+                ),
+            );
+            return;
+        }
+
         self.write_back_runtime_settings();
         let libraries = self.storage_libraries();
         let result = storage::bundle::to_json(&self.cfg, &libraries)
@@ -2310,6 +2298,8 @@ impl App {
             self.engine.stop_all();
             self.active_library = self.cfg.active_library;
             self.page_fade = Instant::now();
+            // The search and the selection belonged to the tab left behind.
+            self.reset_view_state();
         }
         self.apply_config(ctx);
         self.save_now();
@@ -2332,7 +2322,7 @@ impl App {
         if !self
             .theme_choices
             .iter()
-            .any(|(id, _)| id == &self.cfg.theme)
+            .any(|(id, _)| theme::same_id(id, &self.cfg.theme))
         {
             self.cfg.theme = "graphite".to_string();
         }
@@ -2514,19 +2504,10 @@ impl App {
         );
 
         // A substitution is user-visible. It is not a silent fix-up.
-        // The log shows it for that slot until the device comes back.
         for (slot, route) in [(Slot::Monitor, &monitor), (Slot::Cable, &cable)] {
-            let note = route
-                .substituted
-                .as_ref()
-                .map(|text| DeviceNote::warning(text.clone()));
-            if let Some(note) = &note {
-                self.log(
-                    StatusKind::Warning,
-                    format!("{}: {}", slot.label(), note.text),
-                );
+            if let Some(text) = &route.substituted {
+                self.log(StatusKind::Warning, format!("{}: {text}", slot.label()));
             }
-            self.device_note[slot.index()] = note;
         }
 
         self.engine.set_routes(
@@ -3537,6 +3518,12 @@ impl App {
     /// A press that lands on a card or row is left alone, so click-to-play and
     /// drag-to-reorder are untouched. The hit test uses this frame's rects.
     fn marquee_input(&mut self, ui: &Ui, view: Rect, rects: &[(u64, Rect)]) {
+        // A dialog owns the pointer: a marquee behind it would select the cards
+        // the dialog covers.
+        if self.modal_open() {
+            self.marquee = None;
+            return;
+        }
         let ctx = ui.ctx();
         let pointer = ctx.pointer_latest_pos();
         if self.marquee.is_none() {
@@ -3706,12 +3693,16 @@ impl App {
         }
     }
 
-    /// Drops the per-tab view state (search text, selection) and re-derives what
-    /// the board shows for the now-active library: bindings, RAM retention, and
-    /// the pending save. Callers that also change the active library set it
-    /// first.
+    /// Drops the per-tab view state (search text and its filter, selection) and
+    /// re-derives what the board shows for the now-active library: bindings, RAM
+    /// retention, and the pending save. Callers that also change the active
+    /// library set it first.
     fn reset_view_state(&mut self) {
         self.search.clear();
+        // The filter lags the box by a debounce: leaving either behind shows one
+        // frame of the old haystack.
+        self.filter_needle.clear();
+        self.search_pending = None;
         self.selection.clear();
         self.sync_active_library();
         self.mark_dirty();
@@ -4197,15 +4188,18 @@ impl App {
     fn filtered_indices(&self, out: &mut Vec<usize>) {
         out.clear();
         let needle = self.filter_needle.trim();
+        // The cap is a search affordance: without a needle every sound in the tab
+        // must be painted, or the ones past it are invisible and unplayable.
+        let searching = !needle.is_empty();
         for (index, sound) in self.sounds.iter().enumerate() {
             if sound.library_id != self.active_library {
                 continue;
             }
-            if !needle.is_empty() && !sound.search_key.contains(needle) {
+            if searching && !sound.search_key.contains(needle) {
                 continue;
             }
             out.push(index);
-            if out.len() >= MAX_SEARCH_RESULTS {
+            if searching && out.len() >= MAX_SEARCH_RESULTS {
                 break;
             }
         }
@@ -4823,7 +4817,7 @@ impl App {
         let current_name = self
             .theme_choices
             .iter()
-            .find(|(id, _)| id == &self.cfg.theme)
+            .find(|(id, _)| theme::same_id(id, &self.cfg.theme))
             .map(|(_, name)| name.clone())
             .unwrap_or_else(|| selected.clone());
         ComboBox::from_id_salt("settings_theme")
@@ -4832,7 +4826,7 @@ impl App {
             .show_ui(ui, |ui| {
                 for (id, name) in &self.theme_choices {
                     if ui
-                        .selectable_label(selected.as_str() == id.as_str(), name)
+                        .selectable_label(theme::same_id(&selected, id), name)
                         .clicked()
                     {
                         selected = id.clone();
@@ -4865,7 +4859,7 @@ impl App {
         if !self
             .theme_choices
             .iter()
-            .any(|(id, _)| id == &self.cfg.theme)
+            .any(|(id, _)| theme::same_id(id, &self.cfg.theme))
         {
             self.cfg.theme = "graphite".to_string();
         }
@@ -5440,6 +5434,10 @@ impl App {
         use eframe::egui::viewport::ResizeDirection;
         use eframe::egui::CursorIcon;
 
+        // A modal owns the pointer too: no edge resize may start behind it.
+        if self.modal_open() {
+            return;
+        }
         let Some(pos) = ctx.pointer_hover_pos() else {
             return;
         };
@@ -5470,15 +5468,27 @@ impl App {
         }
     }
 
-    fn global_shortcuts(&mut self, ctx: &egui::Context) {
-        // Modal state owns the keyboard; each modal handles its own keys.
-        if self.capture.is_some()
+    /// Whether a modal owns the keyboard and the pointer. Every one of them sits
+    /// above the board, so shortcuts and pointer work must stand down.
+    fn modal_open(&self) -> bool {
+        self.capture.is_some()
             || self.renaming.is_some()
             || self.gaining.is_some()
             || self.deleting.is_some()
             || self.importing.is_some()
             || self.confirm_reset
-        {
+            || self.show_log
+    }
+
+    fn global_shortcuts(&mut self, ctx: &egui::Context) {
+        // A modal owns the keyboard; each one handles its own keys. The activity
+        // log has none of its own, so its Esc is settled here — before the guard,
+        // or it would never close.
+        if self.modal_open() {
+            if self.show_log && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.show_log = false;
+                ctx.request_repaint();
+            }
             return;
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Comma)) {
@@ -5506,8 +5516,6 @@ impl App {
             }
             if self.show_settings {
                 self.close_settings(ctx);
-            } else if self.show_log {
-                self.show_log = false;
             } else if self.drag.is_some() {
                 self.drag = None;
             } else if !self.search.is_empty() {
@@ -5599,7 +5607,9 @@ impl App {
         }
         if space {
             if let Some(id) = self.selection.focus() {
-                self.play_sound(id);
+                // Space plays what is focused; only a plain click collapses the
+                // selection to one sound (SPEC §7).
+                self.play_focused(id);
             }
         }
         if f2 {
@@ -5974,6 +5984,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // The loop owns a decoder thread; stop it before the engine is dropped.
         self.engine.stop_loop();
+        // `Drop` is only the fallback: `panic = "abort"` never runs it, so the
+        // final write happens here too.
+        let _ = self.persist();
     }
 }
 
@@ -8512,8 +8525,8 @@ struct OutputSelection {
 /// The one place Monitor/Cable are resolved from settings at startup: the stored
 /// id, then the friendly name, then (Monitor) the Windows default and the first
 /// device; the Cable falls back to a device whose name says "cable"/"virtual".
-/// Both results are written back into `cfg` so the next launch resolves the same
-/// endpoints.
+/// A slot that had no endpoint is written back into `cfg` so the next launch
+/// resolves the same one; a stored endpoint is never overwritten (FR-5.5.7).
 ///
 /// A slot the user set to "None (silent)" is left empty and stays silent: the
 /// stored choice is not overwritten by a fresh guess (FR-5.5.9).
@@ -8526,6 +8539,11 @@ fn resolve_outputs(
     default_id: Option<&str>,
     cfg: &mut storage::Settings,
 ) -> OutputSelection {
+    // Read before any write-back: an endpoint the user configured — even one that
+    // is unplugged right now — is theirs to keep.
+    let monitor_unset = cfg.monitor_device.is_none() && cfg.monitor_name.is_none();
+    let cable_unset = cfg.cable_device.is_none() && cfg.cable_name.is_none();
+
     let monitor_silent = slot_is_silent(cfg, Slot::Monitor);
     let monitor = if monitor_silent {
         None
@@ -8563,12 +8581,14 @@ fn resolve_outputs(
                         .unwrap_or(true)
             })
             .cloned();
-        if let Some(found) = &cable {
+        // Only a genuine first-run guess is announced as an auto-selection; a
+        // configured cable that is gone is a substitution, reported by `route_slot`.
+        if let (Some(found), true) = (&cable, cable_unset) {
             note = Some(format!("Auto-selected virtual cable: {}", found.name));
         }
     }
 
-    if let Some(device) = &monitor {
+    if let Some(device) = monitor.as_ref().filter(|_| monitor_unset) {
         set_slot_endpoint(
             cfg,
             Slot::Monitor,
@@ -8576,7 +8596,7 @@ fn resolve_outputs(
             Some(device.name.clone()),
         );
     }
-    if let Some(device) = &cable {
+    if let Some(device) = cable.as_ref().filter(|_| cable_unset) {
         set_slot_endpoint(
             cfg,
             Slot::Cable,
@@ -9436,6 +9456,71 @@ mod tests {
         assert_eq!(cfg.cable_device.as_deref(), Some("cable-in"));
     }
 
+    /// A configured endpoint that is not attached right now stays stored: only a
+    /// slot with no endpoint at all is seeded (FR-5.5.7).
+    #[test]
+    fn a_configured_endpoint_should_survive_being_unplugged() {
+        let devices = vec![
+            device("speakers", "Speakers"),
+            device("cable-in", "CABLE Input (VB-Audio)"),
+        ];
+        let mut cfg = storage::Settings {
+            monitor_device: Some("gone-monitor".into()),
+            monitor_name: Some("Headphones".into()),
+            ..storage::Settings::default()
+        };
+        set_slot_endpoint(
+            &mut cfg,
+            Slot::Cable,
+            Some("gone-cable".into()),
+            Some("VB-Audio Cable".into()),
+        );
+
+        let selection = resolve_outputs(&devices, Some("speakers"), &mut cfg);
+        assert_eq!(
+            selection.monitor.as_ref().map(|d| d.id.as_str()),
+            Some("speakers"),
+            "the slot still plays on a substitute"
+        );
+        assert_eq!(
+            selection.cable.as_ref().map(|d| d.id.as_str()),
+            Some("cable-in"),
+            "the stored cable is substituted too"
+        );
+        assert_eq!(
+            cfg.monitor_device.as_deref(),
+            Some("gone-monitor"),
+            "an unplugged monitor keeps its endpoint"
+        );
+        assert_eq!(cfg.monitor_name.as_deref(), Some("Headphones"));
+        assert_eq!(cfg.cable_device.as_deref(), Some("gone-cable"));
+        assert_eq!(cfg.cable_name.as_deref(), Some("VB-Audio Cable"));
+        assert!(
+            selection.note.is_none(),
+            "a substitution is not an auto-selection"
+        );
+    }
+
+    /// A first run (nothing stored) keeps what the guess found, so the next
+    /// launch resolves the same device without guessing again.
+    #[test]
+    fn a_slot_without_an_endpoint_should_be_seeded() {
+        let devices = vec![
+            device("speakers", "Speakers"),
+            device("cable-in", "CABLE Input (VB-Audio)"),
+        ];
+        let mut cfg = storage::Settings::default();
+
+        let selection = resolve_outputs(&devices, Some("speakers"), &mut cfg);
+        assert_eq!(cfg.monitor_device.as_deref(), Some("speakers"));
+        assert_eq!(cfg.monitor_name.as_deref(), Some("Speakers"));
+        assert_eq!(cfg.cable_device.as_deref(), Some("cable-in"));
+        assert!(
+            selection.note.is_some(),
+            "an auto-selected cable is announced"
+        );
+    }
+
     /// The cable's substitute is a virtual device when one is attached, and never
     /// the endpoint the monitor already plays on.
     #[test]
@@ -9502,21 +9587,6 @@ mod tests {
             Some("new-cable".to_string())
         );
         assert!(resolve_device(&devices, Some("old-id"), Some("Old cable")).is_none());
-    }
-
-    /// A start clears a failure note but not a substitution: audio is still
-    /// coming out of a device the user did not pick (FR-5.5.8).
-    #[test]
-    fn a_substitution_stays_reported_after_its_route_starts() {
-        let note = DeviceNote::warning("\"Headphones\" not found - using \"Speakers\"");
-        let kept = note
-            .cleared_by_start()
-            .expect("a substitution survives a successful start");
-        assert!(kept.text.contains("not found"));
-        assert!(matches!(kept.kind, StatusKind::Warning));
-        assert!(DeviceNote::failure("device in use")
-            .cleared_by_start()
-            .is_none());
     }
 
     /// The trimmed dB reads with a sign, so a boost and a cut never look alike.

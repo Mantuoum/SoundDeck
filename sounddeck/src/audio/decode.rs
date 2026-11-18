@@ -1,8 +1,9 @@
-//! Full-file decode, used only by the preload cache.
+//! Full-file decode into resident memory.
 //!
-//! Playback never comes through here any more: sounds that are not preloaded are
-//! streamed. That keeps this path bounded by the preload limits (30 s), so the
-//! old 460 MB transient decode of a long file no longer exists.
+//! The preload cache uses [`decode_file_bounded`], so a resident buffer is
+//! bounded by the per-sound byte cap (≤ 128 MiB), never by the file length.
+//! [`decode_file`] is the plain form bounded by the 20-minute length cap; only
+//! `--diag` and the tests reach it now.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -62,6 +63,9 @@ pub fn decode_file_bounded(
         )));
     }
     let duration_secs = samples.len() as f32 / (CHANNELS as f32 * SAMPLE_RATE as f32);
+    // Resident accounting is `len * 4`, but the Vec grows by doubling: without
+    // this, up to twice that much memory is committed behind the budget's back.
+    samples.shrink_to_fit();
     Ok(DecodedAudio {
         samples: Arc::new(samples),
         duration_secs,

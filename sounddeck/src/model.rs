@@ -6,9 +6,10 @@ pub const APP_NAME: &str = "SoundDeck";
 pub const WINDOW_TITLE: &str = "SoundDeck - Soundboard";
 /// Legacy single-file config, imported once into `config/`.
 pub const CONFIG_FILE: &str = "sounddeck.json";
-pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "wav", "mp3", "ogg", "flac", "m4a", "aac", "opus", "wma", "aif", "aiff",
-];
+/// Formats the build can actually decode: one entry per enabled symphonia
+/// feature (aiff, aac, flac, isomp4/m4a, mp3, ogg/vorbis, pcm, wav).
+pub const SUPPORTED_EXTENSIONS: &[&str] =
+    &["wav", "mp3", "ogg", "flac", "m4a", "aac", "aif", "aiff"];
 
 /// RAM budget bounds, shared by the settings clamp and the preload policy.
 ///
@@ -125,6 +126,25 @@ pub fn format_bytes(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The list is also the file-dialog filter, so it may only name formats the
+    /// build actually enables in symphonia.
+    #[test]
+    fn supported_extensions_should_only_name_decodable_formats() {
+        for extension in SUPPORTED_EXTENSIONS {
+            assert_eq!(
+                *extension,
+                extension.to_ascii_lowercase(),
+                "{extension} must be lowercase to match the lowered file name"
+            );
+        }
+        assert!(is_supported_file(Path::new("A.AIFF")));
+        assert!(is_supported_file(Path::new("track.aif")));
+        // No decoder for these in the build: advertising them fails the "add
+        // the file" dialog later instead of at the filter.
+        assert!(!is_supported_file(Path::new("a.opus")));
+        assert!(!is_supported_file(Path::new("a.wma")));
+    }
 
     #[test]
     fn duration_formatting() {
