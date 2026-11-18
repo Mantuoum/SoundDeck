@@ -26,8 +26,10 @@ Bro wot r u, A geezer or smth? u know how to use a soundboard ryt.
   output.
 - **Global hotkeys** — low-level keyboard hook that passes the key through, so
   the game or app you are in still receives it. Bare keys (F1, `,`, NumPad5) are
-  allowed. A combination belongs to one sound only. Win chords work, but Windows acts
-  on them as well — `Win+A` still opens Action Center while your sound plays.
+  allowed; numpad keys need NumLock on, because with it off the keypad sends Home,
+  Clear and friends instead. A combination belongs to one sound only. Win chords work,
+  but Windows acts on them as well — `Win+A` still opens Action Center while your sound
+  plays.
 - **System chords are refused** — `Ctrl+C`, `Ctrl+V`, `Ctrl+Z`, `Space`, `Delete` and
   friends come back as "Ctrl+C is a system shortcut and can't be used" instead of
   quietly stealing your copy-paste.
@@ -88,8 +90,9 @@ package and a released one are built the same way.
 
 MIT — see [LICENSE](LICENSE).
 
-The bundled Satoshi typeface is licensed under the SIL Open Font License; see
-`sounddeck/assets/Satoshi-FFL.txt`. It is included in the release archive.
+The bundled Satoshi typeface is by Indian Type Foundry / Fontshare and licensed under
+the ITF Free Font License (FFL); see `sounddeck/assets/Satoshi-FFL.txt`. It is included
+in the release archive.
 
 ## Credits
 

@@ -102,7 +102,7 @@ specification:**
 | ID | Requirement |
 | --- | --- |
 | FR-5.3.1 | Sounds MUST be addable from a file dialog and by dropping files or folders onto the board. |
-| FR-5.3.2 | Supported extensions: `wav, mp3, ogg, flac, m4a, aac, opus, wma, aif, aiff`. |
+| FR-5.3.2 | Supported extensions: `wav, mp3, ogg, flac, m4a, aac, aif, aiff`. |
 | FR-5.3.3 | Duplicates MUST be rejected by canonical path, including the same file reached through a different case or path form. |
 | FR-5.3.4 | A sound MUST have: id, display name (defaults to the file stem), path, volume in `0..=1`, trim in dB (FR-5.3.17), optional hotkey, optional RAM preload. |
 | FR-5.3.5 | RAM preload MUST only be meaningful for sounds with a hotkey; assigning no hotkey clears it. |
@@ -111,7 +111,7 @@ specification:**
 | FR-5.3.8 | Search MUST filter the active library by display name and by file name, case-insensitively. |
 | FR-5.3.9 | Board layout MUST support grid and list; the choice is persisted. |
 | FR-5.3.10 | A sound longer than 20 minutes MUST be rejected by the decoder with a clear message. |
-| FR-5.3.11 | Decoded audio retained in memory MUST stay within the RAM budget and 16 sounds. The budget is a setting (`ram_budget_mb`, default 32 MB, range 16–512 MB). A single sound may use the whole budget, but never more than 128 MB, so one trigger cannot spike the process. Admission MUST be decided on the **decoded** byte count: the container estimate is only a fast reject for a clearly oversized file (5 % tolerance), and a sound whose container reports no duration MUST be decoded and weighed rather than refused. A sound the cache cannot admit MUST NOT evict anything, MUST be skipped while the rest of the preload batch continues, and its refusal MUST be logged once per attempt. |
+| FR-5.3.11 | Decoded audio retained in memory MUST stay within the RAM budget and 16 sounds. The budget is a setting (`ram_budget_mb`, default 32 MB, range 16–512 MB). A single sound may use the whole budget, but never more than 128 MB, so one trigger cannot spike the process. Admission MUST be decided on the **decoded** byte count: the container estimate is only a fast reject for a clearly oversized file (5 % tolerance), and a sound whose container reports no duration MUST be decoded and weighed rather than refused. A sound the cache cannot admit MUST NOT evict anything, MUST be skipped while the rest of the preload batch continues, and its refusal MUST be logged once per verdict (re-asserting the same retention MUST NOT decode or log it again). |
 | FR-5.3.12 | A sound that is not resident MUST stream from disk through a bounded channel. It MUST NOT be fully decoded into memory in order to be played once. |
 | FR-5.3.13 | The stream channel MUST default to 8 chunks of 1024 frames (~170 ms) and MUST be raised to 16 only if the `--stats` underrun counter or a listening test shows cracks. |
 | FR-5.3.14 | SoundDeck MUST NOT create, rename, move or delete audio files. Renaming a card or removing a sound changes the board only. |
@@ -217,7 +217,7 @@ specification:**
 | ID | Requirement |
 | --- | --- |
 | FR-5.10.1 | Themes MUST be JSON files in `config/themes/<id>.json`: one pretty-printed object (two-space indent) holding `name`, an optional `light` flag and one key per colour token. The five embedded palettes MUST be seeded as JSON only while the folder holds no theme file in either format, and an existing file is never overwritten. |
-| FR-5.10.2 | The file stem is the theme id; the `name` field is the display name. A missing or empty `name` falls back to the id. |
+| FR-5.10.2 | The file stem is the theme id; the `name` field is the display name. A missing or empty `name` falls back to the id. Ids are matched case-insensitively, because Windows file names are, so `Graphite.json` names the same theme as `graphite.json` (one file, not a second theme). |
 | FR-5.10.3 | A missing or invalid token MUST fall back to the Graphite value. A file that is not valid JSON MUST be skipped with a warning while every other theme still loads. |
 | FR-5.10.4 | Human-editable JSON, not a binary format: users must be able to copy a theme and edit colours (hex strings, with or without `#`) in a text editor. |
 | FR-5.10.5 | Palette colours MUST come from tokens. No hardcoded colours outside the theme module, except the documented `Color32::WHITE` on the active layout segment. |
@@ -233,17 +233,17 @@ specification:**
 | --- | --- |
 | FR-5.11.1 | `config/settings.json` and `config/libraries.json` are versioned JSON (`version: 2`). |
 | FR-5.11.2 | Both files are written atomically with one `.bak` each. |
-| FR-5.11.3 | A corrupt file MUST be preserved as `.corrupt` and replaced by defaults, with a warning in the log. |
+| FR-5.11.3 | An unreadable file MUST be recovered from the interrupted save's `.tmp`, then from the `.bak`, and only then replaced by defaults; each step MUST say in the log what it recovered from. The unreadable file itself MUST be preserved as `.corrupt` (numbered when that name is taken, so an earlier snapshot is never clobbered). |
 | FR-5.11.4 | Unknown fields MUST be ignored on read; missing fields MUST take defaults. |
 | FR-5.11.5 | All values MUST be normalised on load (volumes to `0..=1`, gain to `0..=12`, per-sound trims to the FR-5.3.17 range). |
-| FR-5.11.6 | The legacy `sounddeck.json` MUST be imported once and kept as `sounddeck.v1.json.bak`. |
+| FR-5.11.6 | The legacy `sounddeck.json` MUST be imported once, only while neither `settings.json` nor `libraries.json` exists (a half-written board is never overwritten by it), and kept as `sounddeck.v1.json.bak`. |
 | FR-5.11.7 | Serialization failures MUST be reported, never written as an empty file. |
 
 ### 5.12 Diagnostics
 
 | ID | Requirement |
 | --- | --- |
-| FR-5.12.1 | `--diag [file]` opens the devices, decodes and plays a file, prints device/event/progress data, and exits. |
+| FR-5.12.1 | `--diag [file]` opens the devices, decodes and plays a file, writes device/event/progress data to stdout, and exits. In a release build there is no console window, so that output is only visible when stdout is redirected to a file or when running a debug build. |
 | FR-5.12.2 | `--stats` MUST append one line every 5 s to `%TEMP%\sounddeck-stats.log`: fps, frame time, repaint interval, hidden flag, mixer wakeups, ring underruns, voices, loop state. |
 | FR-5.12.3 | `--settings` MUST open the app on the Settings screen. |
 | FR-5.12.4 | The activity log MUST record load failures, device errors, save problems and hotkey conflicts. |
@@ -277,7 +277,7 @@ specification:**
 | `cycle_tabs_ctrl_tab` | bool | false | Cycle libraries with `Ctrl+Tab` / `Ctrl+Shift+Tab` (off: the chords pass through untouched) |
 | `stop_all_hotkey_enabled` | bool | false | Enables the stop-all hotkey and its sidebar button |
 | `stop_all_hotkey` | string? | null | Label form, e.g. `"Ctrl+Alt+S"` |
-| `window_size` | `[f32;2]`? | null | Parsed for old files, unused |
+| `window_size` | `[f32;2]`? | null | Ignored on read (old field) |
 
 ### 6.2 `config/libraries.json`
 
@@ -339,7 +339,10 @@ relative; anything outside is absolute.
 - `app` MUST be `sounddeck` and `bundle` MUST be 1..=current; a higher number is refused
   as "from a newer version".
 - Paths are references, relative inside the app folder, so a folder that moved together
-  re-resolves on import. Audio files are never copied into the bundle or out of it.
+  re-resolves on import. A relative path whose components climb out of the app folder
+  (`..`) MUST be refused on import; an absolute path is accepted, since audio outside the
+  app folder is referenced and never copied. Audio files are never copied into the bundle
+  or out of it.
 
 ## 7. UI specification
 
@@ -498,13 +501,13 @@ Rules that enforce them:
 | Device unplugged | Slot stops, `DeviceError` logged, `device_ready` cleared, route restartable. |
 | Configured device absent | The stored endpoint is kept. The slot plays on a substitute (default, else first; Cable prefers a cable/virtual device). The activity log names the device that is actually playing. |
 | Device returns no callback for 2 s | Treated as failure rather than polling forever. |
-| Config corrupt | Preserve as `.corrupt`, load defaults, warn. |
+| Config corrupt | Preserve as `.corrupt` (numbered); recover `.tmp`, then `.bak`; defaults last; warn. |
 | Save fails | `save_failed` set, warning logged, no empty file written. |
 | Tray unavailable | `minimize_to_tray` disabled in Settings; minimize falls back to the taskbar. |
 | Keyboard hook blocked | Log entry; app remains usable with the board and tray menu. |
 | Hotkey conflict | The capture dialog refuses the combination and names its owner; a conflict found on load, tab switch or stop-all change unbinds the losing sound (hotkey cleared, RAM off) and logs it. |
 | Blocked chord | Capture refuses it with `<chord> is a system shortcut and can't be used` and saves nothing; one found in the config is unbound at load (sound or stop-all), the sound is kept, and a warning is logged (FR-5.7.11). |
-| RAM preload refused | The sound streams from disk and the log says so once per attempt: `"<name>" is too big; Streaming from disk` for the size caps (per-sound bytes, the RAM budget, the process ceiling), `"<name>" is too long; Streaming from disk` when the sound cannot fit the per-sound bound, `"<name>" has no audio` for an empty decode. Nothing is evicted for a refusal the cache cannot pay for (FR-5.3.11). |
+| RAM preload refused | The sound streams from disk and the log says so once per verdict: `"<name>" is too big; Streaming from disk` for the size caps (per-sound bytes, the RAM budget, the process ceiling), `"<name>" is too long; Streaming from disk` when the sound cannot fit the per-sound bound, `"<name>" has no audio` for an empty decode. Nothing is evicted for a refusal the cache cannot pay for (FR-5.3.11). |
 | Theme id missing | Graphite is used, a warning names the missing id and the available ones, and the stored id is corrected to `graphite` (FR-5.10.8). |
 
 ## 10. Non-goals

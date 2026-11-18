@@ -12,7 +12,7 @@ live in `config/` next to the executable.
 
 ## Features
 
-- Drag and drop audio files (WAV, MP3, OGG, FLAC, M4A/AAC) or add them with the file dialog.
+- Drag and drop audio files (WAV, MP3, OGG, FLAC, M4A/AAC, AIFF) or add them with the file dialog.
 - **Libraries/tabs** in the title bar, after the app name. Add with `+`, rename
   or delete from a tab's context menu. Sounds can be moved between libraries from
   a sound's context menu, and the active library is remembered.
@@ -95,11 +95,11 @@ live in `config/` next to the executable.
   the default and the fallback for any missing token; every colour (including the accent)
   can be overridden per theme. Use **Theme files → Reload** in Settings after editing: the
   colours repaint immediately, without restarting or reselecting the theme.
-  The shipped palettes use a `#0097FF` accent. A file named like a built-in (for example
-  `Graphite.json`) is listed as its own theme alongside the built-in Graphite instead of
-  replacing it — edit `graphite.json` itself to change the default palette. The dropdown
-  shows each theme's `name` and nothing else, so two files sharing a name read the same
-  there: change the `name` field to tell them apart. A 0.5.0
+  The shipped palettes use a `#0097FF` accent. Theme ids are matched
+  case-insensitively, because Windows file names are: a file named `Graphite.json` **is**
+  `graphite.json` — there is only the one file, and editing it changes the default
+  palette. The dropdown shows each theme's `name` and nothing else, so two files sharing
+  a name read the same there: change the `name` field to tell them apart. A 0.5.0
   `<id>.md` theme is converted once on load and kept beside the JSON as `<id>.md.migrated`.
 - Grid and list layouts, search (scoped to the active library), drag to reorder,
   rename, remove with undo.
@@ -279,7 +279,9 @@ MIT. See [`LICENSE`](../LICENSE) at the repository root.
 ```
 
 Enumerates output devices, opens the monitor/cable streams, decodes the file,
-plays it, and prints progress plus WASAPI events.
+plays it, and prints progress plus WASAPI events to stdout. A release build has no
+console window, so redirect stdout to a file to read that output (a debug build shows
+it in the terminal).
 
 `--stats` writes fps, frame time, mixer wakeups and ring underruns to
 `%TEMP%\sounddeck-stats.log` every five seconds.

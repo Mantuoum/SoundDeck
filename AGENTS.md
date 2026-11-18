@@ -24,8 +24,18 @@ G5 (gain menu row is the label only) + doc stragglers (UI-9 and Ctrl+Tab trap in
 ARCHITECTURE)` · `2026-10-29 — Settings reorganization (4 tabs, two-column wide layout,
 one row geometry, reset-all only, stop-all key set in Settings)` · `2026-11-17 — 0.6.0:
 RAM budget, decode-and-weigh, multi-select, A7 empty-library delete; deps to eframe 0.37 /
-symphonia 0.6 / windows 0.62 / rfd 0.18 (MSRV 1.92); opaque controls`. Details live in git
-history.
+symphonia 0.6 / windows 0.62 / rfd 0.18 (MSRV 1.92); opaque controls` · `2026-11-18 —
+audit round (AUDIT-2026-11-18.md): one modal_open predicate (activity log now stands
+global_shortcuts down; marquee/resize gated), atomic write never opens the live file
+(.staged retry, parse-before-rotate), Refused no longer flips the stored ram preference,
+startup keeps unresolved device endpoints (substitute at runtime only), migration only
+while neither new file exists, process ceiling measured before the decode, wheel = one
+step per notch (proportional tail), numpad keys bindable + capture disambiguation, theme
+ids case-insensitive (same_id), last_used stamped on admission, failed/missing decode is
+a verdict (no per-tab-switch retries), set_retain(false) invalidates an in-flight decode,
+loader bail-outs clear loading (abandon_job), decode buffers shrink_to_fit, aiff enabled
+/ opus+wma dropped, crash.log %TEMP% fallback, device_note deleted` · `Details live in git
+history.`
 
 ## 1. Repository layout
 
@@ -136,17 +146,18 @@ copied (SPEC FR-5.3.14: the app never creates/renames/deletes audio files). A si
 slot stores the label `None (silent)` as its device **name** with an empty id, so a
 restart cannot re-resolve it to a device.
 
-- **Atomic write** (`io.rs`): write `.tmp` → rotate current → `.bak` → rename `.tmp`
-  in (copy-retry when Windows holds a lock).
+- **Atomic write** (`io.rs`): write `.tmp` → rotate current → `.bak` (only when the
+  current main still parses) → rename `.tmp` in; rename failure retries via a
+  `.staged` sidecar copy — the live file is never opened for writing.
 - **Recovery order**: main → `.tmp` (promote) → `.bak` (copy back) → defaults. A
   corrupt main file is preserved as `.corrupt` (FR-5.11.3).
 - **Normalize** on every load: clamp volumes 0..1, master gain 0..12 dB and every
   per-sound trim through `engine::clamp_gain_db`, unique non-zero ids, fill empty names,
   bump `version`.
-- **Migration** (`migrate.rs`): legacy `sounddeck.json` imported once; `settings.json`
-  written last as the "migration finished" marker so a crash retries next launch;
-  legacy renamed `sounddeck.v1.json.bak` (`.bak.2`, `.3`, … if taken — backups and
-  `.corrupt` snapshots never clobber an earlier one).
+- **Migration** (`migrate.rs`): legacy `sounddeck.json` imported once, and only while
+  *neither* new file exists (an existing board is never rotated away); libraries
+  written first, settings last; legacy renamed `sounddeck.v1.json.bak` (`.bak.2`,
+  `.3`, … if taken — backups and `.corrupt` snapshots never clobber an earlier one).
 - **Save lifecycle**: every mutation calls `mark_dirty()`; `tick` debounces saves
   (700 ms); `persist()` diffs **JSON fingerprints** and writes only changed files;
   quit forces a final write. `serialize_settings`/`serialize_libraries` are the only
@@ -186,7 +197,7 @@ linear gain.
 
 **Loader thread** (serialized jobs): snapshot (abort if `generation` changed) →
 `policy::route()` → Stream (mark `refused` with reason) or Preload (decode unlocked →
-`evict_to_fit` LRU, never evicting a playing sound → admit or mark `BudgetFull`).
+`evict_to_fit` LRU, never evicting a playing sound → admit or refuse via `Refusal`).
 **Skip-and-continue**: a refusal the cache cannot pay for (`Refusal::evictable()` is
 false — per-sound bytes, the process ceiling, a bad decode) evicts **nothing**, that
 sound streams, and the batch carries on; the line is reported once per verdict, and
@@ -243,7 +254,7 @@ sharing denied — Windows refuses rename/delete while it is on the board (FR-5.
   restartable without an app restart (FR-5.5.7). `App::apply_routes` only ever passes a
   device from the live enumeration: `route_slot` resolves the stored endpoint and, when
   it is gone, substitutes the Windows default (Cable: a `cable`/`virtual` name first,
-  never the Monitor's) and reports it in the log (`device_note`, FR-5.5.8).
+  never the Monitor's) and reports it in the log (FR-5.5.8).
   The stored id/name survive; `refresh_devices`/`retune_slot` refresh a stale name and
   save only when something changed. **`None (silent)` is a route of `None`**: that slot's
   render thread is shut down and the ring cleared, so it is silent immediately and after a
