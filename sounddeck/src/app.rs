@@ -3666,7 +3666,7 @@ impl App {
             ui.painter(),
             &selected_text,
             theme::ui_font(13.5),
-            (width - 30.0).max(24.0),
+            (width - 40.0).max(24.0),
         );
         let combo = ComboBox::from_id_salt(("device", slot.index()))
             .width(width)
@@ -8318,13 +8318,14 @@ fn member_row(
     let row_height = 34.0;
     let missing = is_missing(info);
     let armed = runtime.and_then(|runtime| runtime.armed) == Some(member.id);
-    // name | bar | gain | RAM | [next] | [Locate] | remove. The fixed controls
-    // take 278 px, so the name and the track share what is left instead of
+    // name | bar | gain | RAM | [next] | [Locate] | remove. The controls take a
+    // fixed budget of 178 px plus the optional markers, so the track absorbs the
+    // remaining width and the remove `x` sits toward the right edge instead of
     // leaving a dead gap in the middle of a wide drawer.
-    const CONTROLS_W: f32 = 278.0;
     let available = ui.available_width();
-    let name_width = (available - CONTROLS_W - 8.0 - 120.0).clamp(90.0, 320.0);
-    let bar_width = (available - name_width - CONTROLS_W - 8.0).clamp(120.0, 360.0);
+    let controls_w = 178.0 + if armed { 32.0 } else { 0.0 } + if missing { 68.0 } else { 0.0 };
+    let name_width = (available - controls_w - 120.0).clamp(90.0, 320.0);
+    let bar_width = (available - name_width - controls_w).max(120.0);
     ui.allocate_ui_with_layout(
         Vec2::new(available, row_height),
         Layout::left_to_right(Align::Center),
@@ -8451,46 +8452,51 @@ fn bin_drawer(
         .corner_radius(theme::RADIUS_LG)
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let count = bin.members.len();
-                let buttons_w = 66.0 + 116.0 + 2.0 * ui.spacing().item_spacing.x + 8.0;
-                let title_w = (ui.available_width() - buttons_w).max(0.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(title_w, 28.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{} - {count} sound{}",
-                                    bin.name,
-                                    if count == 1 { "" } else { "s" }
-                                ))
-                                .font(theme::medium(15.0))
-                                .color(theme::text()),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ghost_button(ui, "Done", Vec2::new(66.0, 28.0)).clicked() {
-                        actions.push(Action::ToggleBinDrawer(bin.id));
-                    }
-                    if ghost_button(ui, "Add sounds...", Vec2::new(116.0, 28.0)).clicked() {
-                        actions.push(Action::AddSoundsToBin(bin.id));
-                    }
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                // Both drawer parents zero `item_spacing`; restore the header gap so
+                // "Add sounds..." and "Done" do not touch.
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.horizontal(|ui| {
+                    let count = bin.members.len();
+                    let buttons_w = 66.0 + 116.0 + 2.0 * ui.spacing().item_spacing.x + 8.0;
+                    let title_w = (ui.available_width() - buttons_w).max(0.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(title_w, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} - {count} sound{}",
+                                        bin.name,
+                                        if count == 1 { "" } else { "s" }
+                                    ))
+                                    .font(theme::medium(15.0))
+                                    .color(theme::text()),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost_button(ui, "Done", Vec2::new(66.0, 28.0)).clicked() {
+                            actions.push(Action::ToggleBinDrawer(bin.id));
+                        }
+                        if ghost_button(ui, "Add sounds...", Vec2::new(116.0, 28.0)).clicked() {
+                            actions.push(Action::AddSoundsToBin(bin.id));
+                        }
+                    });
                 });
+                ui.add_space(2.0);
+                section_line(ui);
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for member in &bin.members {
+                    let info = infos.get(&member.id).cloned().unwrap_or_default();
+                    member_row(ui, bin.id, member, &info, runtime, actions);
+                }
             });
-            ui.add_space(2.0);
-            section_line(ui);
-            ui.add_space(6.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            for member in &bin.members {
-                let info = infos.get(&member.id).cloned().unwrap_or_default();
-                member_row(ui, bin.id, member, &info, runtime, actions);
-            }
         });
     frame.response.rect
 }
@@ -8554,13 +8560,24 @@ fn draw_grid(
                     .map(|&index| &bins[index])
                     .find(|bin| bin.id == open)
                 {
-                    let full = ui.available_width();
-                    let width = full.min(DRAWER_MAX_W);
-                    let pad = ((full - width) * 0.5).max(0.0);
-                    ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    // Size from the board content width, not the raw available
+                    // width: the drawer then shares the toolbar's and the cards'
+                    // right edge and stays clear of the floating scroll bar.
+                    let full = width;
+                    let drawer_w = full.min(DRAWER_MAX_W);
+                    let pad = ((full - drawer_w) * 0.5).max(0.0);
+                    // The pad lives in the horizontal row, the drawer body gets a
+                    // vertical parent of its own: one row would otherwise stack
+                    // the header, the section line and every member side by side
+                    // and collapse the frame into a clipped strip.
+                    ui.horizontal_top(|ui| {
                         ui.add_space(pad);
-                        drawer_rect =
-                            Some(bin_drawer(ui, bin, runtimes.get(&bin.id), infos, actions));
+                        ui.vertical(|ui| {
+                            ui.set_width(drawer_w);
+                            drawer_rect =
+                                Some(bin_drawer(ui, bin, runtimes.get(&bin.id), infos, actions));
+                        });
                     });
                 }
             }
@@ -8619,6 +8636,7 @@ fn draw_list(
                 );
                 rects.push((bin.id, rect));
                 if open_bin == Some(bin.id) {
+                    ui.add_space(6.0);
                     drawer_rect = Some(bin_drawer(ui, bin, runtimes.get(&bin.id), infos, actions));
                 }
                 ui.add_space(6.0);
@@ -9062,14 +9080,14 @@ fn item_geometry(
                 pill_font: 12.5,
                 // Compact RAM / disk / missing chip at the top-left.
                 chip: Some(Rect::from_min_size(
-                    rect.left_top() + Vec2::new(12.0, 10.0),
+                    rect.left_top() + Vec2::new(CARD_PAD, 10.0),
                     Vec2::new(54.0, 20.0),
                 )),
                 chip_tag: "ram",
                 chip_font: 10.5,
                 // Close button: clean vector X, exactly centered.
                 close: Rect::from_min_size(
-                    rect.right_top() + Vec2::new(-34.0, 9.0),
+                    rect.right_top() + Vec2::new(-(CARD_PAD + 24.0), 9.0),
                     Vec2::new(24.0, 24.0),
                 ),
                 close_tag: "close",
@@ -9080,8 +9098,8 @@ fn item_geometry(
                 volume_tag: "cardvol",
                 volume_compact: false,
                 progress: Rect::from_min_max(
-                    Pos2::new(rect.left() + 12.0, rect.bottom() - 5.0),
-                    Pos2::new(rect.right() - 12.0, rect.bottom() - 3.0),
+                    Pos2::new(rect.left() + CARD_PAD, rect.bottom() - 5.0),
+                    Pos2::new(rect.right() - CARD_PAD, rect.bottom() - 3.0),
                 ),
                 progress_alpha: 45,
             }
@@ -11287,12 +11305,58 @@ mod tests {
         );
         let volume = grid.volume.expect("cards always draw the volume bar");
         assert!(card.contains_rect(volume));
+        assert!(card.contains_rect(grid.pill), "the pill stays on the card");
+        assert!(
+            card.contains_rect(grid.close),
+            "the close X stays on the card"
+        );
+        assert!(
+            card.contains_rect(grid.progress),
+            "the progress line stays on the card"
+        );
+        assert!(card.contains_rect(grid.name), "the name stays on the card");
+        assert!(
+            volume.left() >= grid.pill.right(),
+            "the track starts after the pill"
+        );
+        assert!(
+            grid.name.right() <= grid.close.left() + 0.01,
+            "the name stops before the close X"
+        );
+
+        // Real grid widths (two- and three-column boards) keep the same order;
+        // the minimum card may drop the track, so only containment is asserted
+        // there.
+        for card_width in [245.8_f32, 256.5] {
+            let card = Rect::from_min_size(Pos2::ZERO, Vec2::new(card_width, CARD_HEIGHT));
+            let grid = item_geometry(ItemLayout::Grid, card, true, true, false);
+            assert!(card.contains_rect(grid.pill));
+            assert!(card.contains_rect(grid.close));
+            assert!(card.contains_rect(grid.progress));
+            assert!(card.contains_rect(grid.name));
+            if let Some(volume) = grid.volume {
+                assert!(card.contains_rect(volume));
+                assert!(volume.left() >= grid.pill.right());
+            }
+            assert!(grid.name.right() <= grid.close.left() + 0.01);
+        }
+
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(GRID_MIN_CARD_W, CARD_HEIGHT));
+        let grid = item_geometry(ItemLayout::Grid, narrow, true, true, false);
+        assert!(narrow.contains_rect(grid.pill));
+        assert!(narrow.contains_rect(grid.close));
+        assert!(narrow.contains_rect(grid.progress));
+        assert!(narrow.contains_rect(grid.name));
 
         let row = Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, ROW_HEIGHT));
         let list = item_geometry(ItemLayout::List, row, true, true, false);
         assert_eq!(list.radius, theme::RADIUS_MD);
         assert!(!list.flash_overlay);
         assert!(row.contains_rect(list.chip.expect("RAM chip while the state is shown")));
+        assert!(row.contains_rect(list.pill));
+        assert!(row.contains_rect(list.close));
+        assert!(row.contains_rect(list.progress));
+        assert!(list.pill.right() <= list.close.left() + 0.01);
         let volume = list.volume.expect("a wide row has room for the track");
         assert!(row.contains_rect(volume));
         assert!(
