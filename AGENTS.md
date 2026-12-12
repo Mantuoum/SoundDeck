@@ -42,7 +42,9 @@ RAM switch edits the default and is never disabled, verdicts survive a tab round
 wins"), second launch posts through the hotkey service, legacy read errors are reported,
 block drops on themselves are no-ops, save deadline capped` · `2026-12-12 — 0.7.0 bins:
 schema v3 + version-aware parse, `playback/bins` pick/arm registry, bin board + editor,
-merge/group/drag, undo enum, lookahead preload` · `Details live in git
+merge/group/drag, undo enum, lookahead preload` · `2026-12-12 — UI bug-fix pass: topmost-only Esc
+and popup backdrop guard, container card menu, truncation everywhere, scrollbar gutter,
+hairline snapping, drop-outside cancel, hotkey foreground guard` · `Details live in git
 history.`
 
 ## 1. Repository layout
@@ -343,8 +345,10 @@ warning, the bin kept (FR-5.7.11). The blocklist is the exact set SPEC lists: `E
 `Ctrl+Tab` and `Ctrl+Shift+Tab` are deliberately not in it, and a duplicate that arrives
 only in the config is reported. Only the active library's bins are bound; switching tabs
 rebinds. Injected keystrokes (`SendInput`, macros, Stream Deck) are honoured like real
-ones — SPEC FR-5.7.12 says so. The hook is best-effort against
-elevated windows/AV (FR-5.7.8 — documented, not hidden). Tray: double-click show/hide,
+ones — SPEC FR-5.7.12 says so. A chord pressed while one of SoundDeck's own windows is
+foreground is ignored (`own_window_is_foreground`), so typing in search or rename cannot
+trigger a bin; pass-through still delivers the key to the field. The hook is best-effort
+against elevated windows/AV (FR-5.7.8 — documented, not hidden). Tray: double-click show/hide,
 right-click menu (Show/Hide, Stop all, Quit), tooltip updated every 3 s. The second
 launch's `SHOW_MSG` runs the same show path as a tray double-click, so it clears the
 hidden state and re-adds the taskbar tab.
@@ -362,7 +366,7 @@ work and runs even while hidden; `App::ui(ui, frame)` is the paint pass on the r
 `logic`: detect Settings transition → debounce search (`search` → `filter_needle`, 120 ms)
 → `poll_events` (playback/engine/hotkey channels plus the `explorer_tx` shell-log channel)
 → close/minimize handling → (`hidden` → `hidden_tick` and stop) → `global_shortcuts`
-(typing-guarded: `focused().is_some()`, and egui reads Tab for focus navigation *before*
+(typing-guarded: `ctx.text_edit_focused()`, and egui reads Tab for focus navigation *before*
 the UI pass, so Ctrl+Tab parks the focus on `TAB_FOCUS_BLOCK` to cancel that grant —
 cleared at the end of `ui`; without it the chord dies until the window is clicked) →
 edge-resize hit-testing → `tick` (loop state, save debounce, meters, frame pacing).
@@ -393,10 +397,12 @@ click plays and collapses to one bin, Ctrl+click toggles, Shift+click takes the 
 range, and a drag on empty board space is a marquee. Delete removes the batch as one
 undoable `Undo::DeleteBins` (ascending-index restore); the context menu on a
 multi-selection offers **Move N bins to** / **Group N bins…** / **Remove N bins**, and a
-selected card drags the whole block. Drag: a card body merges, `Alt` inserts before/after
+selected card drags the whole block. The menu is attached with
+`container_context_menu`, so a secondary click over the pill, chip, close X or volume bar
+opens it too. Drag: a card body merges, `Alt` inserts before/after
 by the pointer half, a gap or empty area inserts at the nearest boundary, a tab moves the
-bins, and files dropped on a card append to it. `Ctrl+G` groups, `Ctrl+Shift+O` adds files
-as one bin.
+bins, and files dropped on a card append to it; a release outside the board view cancels.
+`Ctrl+G` groups, `Ctrl+Shift+O` adds files as one bin.
 Deleting a library opens a dialog (`deleting`): move its bins to a chosen library, or
 remove them from the board (files untouched); cancel leaves everything alone. An empty
 library has nothing to move or remove, so it is deleted straight away with no dialog
@@ -416,8 +422,10 @@ after any name/path/hotkey change, never re-derive them while painting.
 reset-all confirmation, activity log (last 200 entries, a repeated message refreshes the
 newest instead of stacking). They all anchor on `App::content_rect` — the rect the body
 was painted into — so one opened from Settings is centred on the settings content, not
-offset toward the sidebar. While any of them is open, `global_shortcuts` stands down (OS
-hotkeys still fire: pass-through).
+offset toward the sidebar. Closing goes through `ModalResponse::should_close()`, so only
+the topmost modal reacts to `Esc`, and a modal's own open popup (a `ComboBox` dropdown)
+swallows the first click/`Esc` instead of dismissing the dialog. While any of them is open,
+`global_shortcuts` stands down (OS hotkeys still fire: pass-through).
 Outside modals, a focused text field suppresses every board shortcut (quit and Settings
 stay live). Tab drop targets live beside them: a card dragged over a library tab tints
 that tab, and the drop is a move with the context menu's semantics, without switching the

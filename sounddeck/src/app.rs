@@ -749,6 +749,10 @@ pub struct App {
     /// Modals centre on it, so one opened from Settings is not pulled left by
     /// the rail that is not on screen (B13).
     content_rect: Rect,
+    /// The board's scroll viewport this frame. Drops and overlays are clipped to
+    /// it, so releasing a drag over the sidebar or status bar is a cancel, not a
+    /// reorder.
+    board_view: Rect,
     capture: Option<CaptureState>,
     /// Global stop-all binding, parsed from settings.
     stop_all: Option<Hotkey>,
@@ -974,6 +978,7 @@ impl App {
             show_log: false,
             show_settings: open_settings,
             content_rect: Rect::ZERO,
+            board_view: Rect::NOTHING,
             capture: None,
             stop_all,
             renaming: None,
@@ -1409,6 +1414,7 @@ impl App {
                                 pointer,
                                 alt,
                                 layout,
+                                self.board_view,
                             ) {
                                 // A tab is the context menu's "Move to" (B11).
                                 Some(DropLanding::Library(library_id)) => {
@@ -2699,8 +2705,11 @@ impl App {
         else {
             return;
         };
-        let mut close = ctx.input(|input| input.key_pressed(Key::Escape));
+        let mut close = false;
         let mut replace = false;
+        let current_bins = self.bins.len();
+        let current_sounds: usize = self.bins.iter().map(|bin| bin.members.len()).sum();
+        let current_libraries = self.libraries.len();
 
         let content = self.content_rect;
         modal_shell(
@@ -2720,12 +2729,14 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!(
-                        "Replace current board? {} bin{} ({} sound{}) across {} librar{} will be replaced.",
-                        bins,
+                        "Replace the current board? You have {current_bins} bin{} \
+                         ({current_sounds} sound{}) across {current_libraries} librar{}. \
+                         This file has {bins} bin{} ({sounds} sound{}) across {libraries} librar{}.",
+                        if current_bins == 1 { "" } else { "s" },
+                        if current_sounds == 1 { "" } else { "s" },
+                        if current_libraries == 1 { "y" } else { "ies" },
                         if bins == 1 { "" } else { "s" },
-                        sounds,
                         if sounds == 1 { "" } else { "s" },
-                        libraries,
                         if libraries == 1 { "y" } else { "ies" }
                     ))
                     .size(11.5)
@@ -2837,7 +2848,7 @@ impl App {
         if !self.confirm_reset {
             return;
         }
-        let mut close = ctx.input(|input| input.key_pressed(Key::Escape));
+        let mut close = false;
         let mut confirm = false;
 
         let content = self.content_rect;
@@ -3324,8 +3335,11 @@ impl App {
                     .show(ui, |ui| {
                         // Pin the content to the panel: a child that sizes to its
                         // text (the device combo) must not widen every row after it.
-                        ui.set_width(ui.available_width());
-                        let full = Vec2::new(ui.available_width(), 32.0);
+                        // Reserve the floating scroll bar's lane so the handle never
+                        // covers the combo arrow or a card border.
+                        let content_width = scroll_content_width(ui);
+                        ui.set_width(content_width);
+                        let full = Vec2::new(content_width, 32.0);
                         let load = accent_button(ui, "Load sounds", full);
                         if load.clicked() {
                             self.open_file_dialog();
@@ -3650,7 +3664,14 @@ impl App {
                 ui.separator();
                 for device in &self.devices {
                     let active = current_id.as_deref() == Some(device.id.as_str());
-                    let label = device.name.to_string();
+                    // `ComboBox::width` is a minimum, so an untruncated item
+                    // widens the popup past the sidebar.
+                    let label = theme::truncate(
+                        ui.painter(),
+                        &device.name,
+                        theme::ui_font(13.5),
+                        (ui.available_width() - 24.0).max(40.0),
+                    );
                     if ui.selectable_label(active, label).clicked() {
                         chosen = Some(Some(device.id.clone()));
                         ui.close();
@@ -3995,7 +4016,7 @@ impl App {
         let bar_right = width;
         let row_h = 15.0;
         // The dB scale is the first thing to go on short windows.
-        let scale_h = if compact { 0.0 } else { 13.0 };
+        let scale_h = if compact { 0.0 } else { 14.0 };
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(width, row_h * 2.0 + scale_h), Sense::hover());
         let painter = ui.painter();
@@ -4028,7 +4049,8 @@ impl App {
                     Pos2::new(rect.left() + bar_right, scale_y),
                 ),
                 db,
-            );
+            )
+            .round();
             painter.line_segment(
                 [Pos2::new(x, scale_y), Pos2::new(x, scale_y + 3.0)],
                 Stroke::new(1.0_f32, theme::alpha(theme::faint(), 120)),
@@ -4041,7 +4063,7 @@ impl App {
                 Align2::CENTER_TOP
             };
             painter.text(
-                Pos2::new(x, scale_y + 3.0),
+                Pos2::new(x, scale_y + 2.0),
                 align,
                 format!("{}", db as i32),
                 theme::ui_font(8.5),
@@ -4060,7 +4082,25 @@ impl App {
                 None => (StatusKind::Info, "Ready"),
             };
             status_dot(ui, kind.color());
-            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(kind.color())).truncate());
+            // Reserve the button's cell first: a truncating label placed before
+            // a right-to-left block takes the whole row, so the button used to
+            // vanish behind the panel edge on a long message.
+            let button_w = ui
+                .painter()
+                .layout_no_wrap(
+                    "Activity log".to_owned(),
+                    theme::ui_font(11.5),
+                    theme::muted(),
+                )
+                .size()
+                .x
+                + ui.spacing().button_padding.x * 2.0
+                + 4.0;
+            let label_w = (ui.available_width() - button_w - ui.spacing().item_spacing.x).max(0.0);
+            ui.add_sized(
+                [label_w, 18.0],
+                egui::Label::new(RichText::new(text).size(12.5).color(kind.color())).truncate(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if tiny_button(ui, "Activity log").clicked() {
                     self.show_log = true;
@@ -4196,6 +4236,7 @@ impl App {
             };
             self.marquee_input(ui, board_view, hit_rects);
         }
+        self.board_view = board_view;
 
         self.card_rects = rects;
         self.row_rects = rows;
@@ -4285,17 +4326,22 @@ impl App {
             self.selection.anchor = self.selection.ids.last().copied();
             self.marquee = None;
         } else {
-            ui.painter().rect_filled(
-                rectangle,
-                CornerRadius::same(0),
-                theme::mix(theme::panel(), theme::accent(), 24.0 / 255.0),
-            );
-            ui.painter().rect_stroke(
-                rectangle,
-                CornerRadius::same(0),
-                Stroke::new(1.0_f32, theme::accent()),
-                StrokeKind::Inside,
-            );
+            // Paint only the part inside the board: dragging up from the grid
+            // must not draw the selection rectangle over the search field.
+            let visible = rectangle.intersect(view);
+            if visible.is_positive() {
+                ui.painter().rect_filled(
+                    visible,
+                    CornerRadius::same(0),
+                    theme::mix(theme::panel(), theme::accent(), 24.0 / 255.0),
+                );
+                ui.painter().rect_stroke(
+                    visible,
+                    CornerRadius::same(0),
+                    Stroke::new(1.0_f32, theme::accent()),
+                    StrokeKind::Inside,
+                );
+            }
             ctx.request_repaint();
         }
     }
@@ -4629,7 +4675,7 @@ impl App {
             .filter(|bin| bin.library_id == library.id)
             .count();
 
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close = false;
         let mut outcome = None;
         let content = self.content_rect;
         modal_shell(
@@ -4659,12 +4705,27 @@ impl App {
                 settings_value(ui, "Move to", 190.0, |ui| {
                     ComboBox::from_id_salt("delete_library_target")
                         .width(190.0)
-                        .selected_text(RichText::new(&selected_name).size(13.5))
+                        .truncate()
+                        .selected_text(
+                            RichText::new(theme::truncate(
+                                ui.painter(),
+                                &selected_name,
+                                theme::ui_font(13.5),
+                                160.0,
+                            ))
+                            .size(13.5),
+                        )
                         .show_ui(ui, |ui| {
                             ui.set_min_width(170.0);
                             for target in &targets {
+                                let label = theme::truncate(
+                                    ui.painter(),
+                                    &target.name,
+                                    theme::ui_font(13.5),
+                                    (ui.available_width() - 20.0).max(40.0),
+                                );
                                 if ui
-                                    .selectable_label(target.id == state.target_id, &target.name)
+                                    .selectable_label(target.id == state.target_id, label)
                                     .clicked()
                                 {
                                     state.target_id = target.id;
@@ -5665,11 +5726,23 @@ impl App {
             .unwrap_or_else(|| selected.clone());
         ComboBox::from_id_salt("settings_theme")
             .width(width)
-            .selected_text(current_name)
+            .truncate()
+            .selected_text(theme::truncate(
+                ui.painter(),
+                &current_name,
+                theme::ui_font(13.5),
+                (width - 30.0).max(24.0),
+            ))
             .show_ui(ui, |ui| {
                 for (id, name) in &self.theme_choices {
+                    let label = theme::truncate(
+                        ui.painter(),
+                        name,
+                        theme::ui_font(13.5),
+                        (ui.available_width() - 20.0).max(40.0),
+                    );
                     if ui
-                        .selectable_label(theme::same_id(&selected, id), name)
+                        .selectable_label(theme::same_id(&selected, id), label)
                         .clicked()
                     {
                         selected = id.clone();
@@ -5946,10 +6019,6 @@ impl App {
             "Rename bin"
         };
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            close = true;
-        }
-
         let content = self.content_rect;
         modal_shell(
             ctx,
@@ -6046,7 +6115,7 @@ impl App {
         let member_ids: Vec<u64> = bin.members.iter().map(|member| member.id).collect();
         let infos = self.playback.info_map(&member_ids);
         let runtime = self.bins_registry.runtime(bin_id).unwrap_or_default();
-        let mut close = ctx.input(|input| input.key_pressed(Key::Escape));
+        let mut close = false;
         let mut actions: Vec<Action> = Vec::new();
         let content = self.content_rect;
         let title = bin.name.clone();
@@ -6237,9 +6306,6 @@ impl App {
 
         let mut close = false;
         let mut commit = false;
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            close = true;
-        }
 
         let content = self.content_rect;
         modal_shell(
@@ -6366,15 +6432,28 @@ impl App {
                             } else {
                                 format!("{}m ago", secs / 60)
                             };
+                            let when_w = ui
+                                .painter()
+                                .layout_no_wrap(when.clone(), theme::ui_font(10.0), theme::faint())
+                                .size()
+                                .x
+                                + ui.spacing().item_spacing.x;
                             ui.horizontal_top(|ui| {
                                 status_dot(ui, entry.kind.color());
-                                ui.label(RichText::new(&entry.text).size(12.5).color(
-                                    if entry.kind == StatusKind::Error {
-                                        theme::red()
-                                    } else {
-                                        theme::text()
-                                    },
-                                ));
+                                let label_w =
+                                    (ui.available_width() - when_w - ui.spacing().item_spacing.x)
+                                        .max(0.0);
+                                ui.add_sized(
+                                    [label_w, 18.0],
+                                    egui::Label::new(RichText::new(&entry.text).size(12.5).color(
+                                        if entry.kind == StatusKind::Error {
+                                            theme::red()
+                                        } else {
+                                            theme::text()
+                                        },
+                                    ))
+                                    .truncate(),
+                                );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(RichText::new(when).size(10.0).color(theme::faint()));
                                 });
@@ -6412,6 +6491,7 @@ impl App {
             pointer,
             alt,
             layout,
+            self.board_view,
         ) {
             Some(DropLanding::Merge(target)) if !drag.ids.contains(&target) => {
                 if let Some((_, rect)) = self
@@ -6420,7 +6500,12 @@ impl App {
                     .chain(self.row_rects.iter())
                     .find(|(id, _)| *id == target)
                 {
-                    let radius = CornerRadius::same(theme::RADIUS_LG);
+                    // A list row's surface radius is MD; the shared overlay must
+                    // not bulge past its corners.
+                    let radius = CornerRadius::same(match layout {
+                        ItemLayout::Grid => theme::RADIUS_LG,
+                        ItemLayout::List => theme::RADIUS_MD,
+                    });
                     painter.rect_filled(*rect, radius, theme::alpha(theme::accent(), 36));
                     painter.rect_stroke(
                         *rect,
@@ -6458,8 +6543,19 @@ impl App {
                             (rect.left_bottom(), rect.right_bottom(), Vec2::new(0.0, 3.0))
                         }
                     };
+                    let clamp = |point: Pos2| {
+                        Pos2::new(
+                            point.x.clamp(
+                                self.board_view.left(),
+                                (self.board_view.right() - 7.0).max(self.board_view.left()),
+                            ),
+                            point
+                                .y
+                                .clamp(self.board_view.top(), self.board_view.bottom()),
+                        )
+                    };
                     painter.line_segment(
-                        [start + offset, end + offset],
+                        [clamp(start + offset), clamp(end + offset)],
                         Stroke::new(3.0_f32, theme::accent()),
                     );
                 }
@@ -6554,8 +6650,12 @@ impl App {
         };
         let screen = ctx.content_rect();
         let margin = 6.0;
+        // The window buttons are flush with the right edge, so the close button's
+        // last pixels sat inside the resize band and could swallow its release.
+        let over_window_buttons = pos.y <= screen.top() + TITLEBAR_HEIGHT
+            && pos.x >= screen.right() - 3.0 * WINDOW_BUTTON_W;
         let left = pos.x <= screen.left() + margin;
-        let right = pos.x >= screen.right() - margin;
+        let right = !over_window_buttons && pos.x >= screen.right() - margin;
         let top = pos.y <= screen.top() + margin;
         let bottom = pos.y >= screen.bottom() - margin;
         if !(left || right || top || bottom) {
@@ -6594,13 +6694,13 @@ impl App {
 
     fn global_shortcuts(&mut self, ctx: &egui::Context) {
         // A modal owns the keyboard; each one handles its own keys. The activity
-        // log has none of its own, so its Esc is settled here — before the guard,
-        // or it would never close.
+        // log is a modal too, so its Esc goes through the same topmost-only path.
         if self.modal_open() {
-            if self.show_log && ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.show_log = false;
-                ctx.request_repaint();
-            }
+            return;
+        }
+        // An open context menu or ComboBox popup owns the board shortcuts: Delete
+        // and Ctrl+G must not act on the selection behind the menu.
+        if ctx.any_popup_open() {
             return;
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Comma)) {
@@ -6612,20 +6712,17 @@ impl App {
             return;
         }
 
-        // Whether a widget owns the keyboard. Everything below that changes
+        // Whether a text field owns the keyboard. Everything below that changes
         // the board is suppressed while that is true; only quitting and the
-        // settings toggle above stay available. A text field takes focus by
-        // click or by `focus_search`; the only other way in is egui's Tab
-        // navigation, and Ctrl+Tab cancels the move that press would make (G3),
-        // so one chord can never suppress the next.
-        let typing = ctx.memory(|m| m.focused().is_some());
+        // settings toggle above stay available. A focused button or card does not
+        // count: egui focuses every clickable widget under Tab, and treating that
+        // as "typing" silently disabled Delete/Space/F2 with no visible focus.
+        let typing = ctx.text_edit_focused();
 
-        // Esc is a universal "back": close an open popup first, then the current
-        // overlay, cancel a drag, clear a search, and only then stop playback.
+        // Esc is a universal "back": leave the current overlay, then cancel a
+        // drag, clear a search, and only then stop playback. An open popup was
+        // already left to egui above.
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if ctx.any_popup_open() {
-                return;
-            }
             if self.show_settings {
                 self.close_settings(ctx);
             } else if self.drag.is_some() {
@@ -7446,9 +7543,15 @@ fn drop_landing(
     pointer: Pos2,
     alt: bool,
     layout: ItemLayout,
+    view: Rect,
 ) -> Option<DropLanding> {
     if let Some(id) = drop_target(tabs, pointer) {
         return Some(DropLanding::Library(id));
+    }
+    // Outside the board's scroll view (sidebar, toolbar, status bar) a release
+    // is a cancel: falling back to the nearest card would silently reorder.
+    if !view.contains(pointer) {
+        return None;
     }
     let items: &[(u64, Rect)] = match layout {
         ItemLayout::Grid => cards,
@@ -7782,7 +7885,11 @@ fn settings_status_row(ui: &mut Ui, title: &str, status: &str, color: Color32) {
         },
         |ui| {
             // Right-to-left: the text ends at the row edge, the dot before it.
-            ui.add(egui::Label::new(RichText::new(status).size(10.5).color(color)).truncate());
+            // Reserve the dot's cell so a 3-digit readout cannot push it out.
+            ui.add_sized(
+                [(SETTINGS_STATUS_W - 18.0).max(0.0), 16.0],
+                egui::Label::new(RichText::new(status).size(10.5).color(color)).truncate(),
+            );
             status_dot(ui, color);
         },
     );
@@ -7965,8 +8072,9 @@ fn settings_key_pill(ui: &mut Ui, id: Id, hotkey: Option<Hotkey>) -> bool {
 }
 
 fn settings_rule(ui: &mut Ui) {
+    let y = ui.cursor().min.y.round();
     let rect = Rect::from_min_size(
-        ui.cursor().min,
+        Pos2::new(ui.cursor().min.x, y),
         Vec2::new(ui.available_width(), SETTINGS_RULE_H),
     );
     ui.painter()
@@ -8268,19 +8376,25 @@ fn paint_settings_icon(painter: &egui::Painter, rect: Rect, tab: SettingsTab, co
     }
 }
 
+/// Width available to content inside a `ScrollArea` whose floating bar paints
+/// over the right edge. A floating bar allocates no width, so every scroll area
+/// that lays out full-width rows must subtract it itself.
+fn scroll_content_width(ui: &Ui) -> f32 {
+    let scroll = ui.spacing().scroll;
+    let gutter = if scroll.floating {
+        scroll.bar_outer_margin + scroll.bar_width
+    } else {
+        0.0
+    };
+    (ui.available_width() - gutter).max(0.0)
+}
+
 /// Width the board's content may use: everything the panel gives us, minus the
 /// strip a floating scroll bar draws over. The toolbar and the grid both size
 /// themselves from this one number, which is what makes the RAM pill and the
 /// last column share a right edge (B4).
 fn board_content_width(ui: &Ui) -> f32 {
-    let scroll = ui.spacing().scroll;
-    // A solid bar already shrinks `available_width`; a floating one does not.
-    let gutter = if scroll.floating {
-        scroll.bar_width + scroll.bar_outer_margin
-    } else {
-        0.0
-    };
-    (ui.available_width() - gutter).max(BOARD_CONTENT_MIN_W)
+    scroll_content_width(ui).max(BOARD_CONTENT_MIN_W)
 }
 
 /// Column count and card width for one content width. The cards plus the gaps
@@ -8455,17 +8569,35 @@ fn modal_shell(
             ui.set_width(width);
             body(ui, close);
         });
-    if modal.backdrop_response.clicked() {
+    // Only the topmost modal reacts to Esc, and Escape/backdrop never close the
+    // dialog while one of its own popups (a ComboBox) is open. This is what stops
+    // one Escape from cancelling the gain dialog and the editor beneath it.
+    let backdrop_with_popup = modal.backdrop_response.clicked() && modal.any_popup_open;
+    if modal.should_close() && !backdrop_with_popup {
         *close = true;
     }
 }
 
 fn modal_header(ui: &mut Ui, title: &str, id: Id, close: &mut bool) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .font(theme::medium(20.0))
-                .color(theme::text()),
+        // Reserve the close cell before the title takes the row: an untruncated
+        // title in a horizontal layout leaves the X zero width, so it would be
+        // painted outside the dialog.
+        let close_w = 26.0 + ui.spacing().item_spacing.x;
+        let title_w = (ui.available_width() - close_w).max(0.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(title_w, 26.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .font(theme::medium(20.0))
+                            .color(theme::text()),
+                    )
+                    .truncate(),
+                );
+            },
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
@@ -8574,22 +8706,30 @@ fn hotkey_pill(
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
-        label,
+        theme::truncate(
+            painter,
+            label,
+            theme::ui_font(font_size),
+            (rect.width() - 8.0).max(0.0),
+        ),
         theme::ui_font(font_size),
         color,
     );
     let clicked = pill.clicked();
     // A tooltip cannot show while the item is not hovered, and building it was a
-    // string allocation per item per frame.
+    // string allocation per item per frame. The full chord is named even when the
+    // pill had to truncate a long one.
     if pill.hovered() {
-        pill.on_hover_text("Set a global hotkey (works while hidden)");
+        pill.on_hover_text(match &bin.hotkey_label {
+            Some(label) => format!("{label} - click to change (works while hidden)"),
+            None => "Set a global hotkey (works while hidden)".to_string(),
+        });
     }
     clicked
 }
 
 /// RAM / disk / arming / missing chip. A readout of the bin's **next** pick;
-/// clicking it toggles every member's preload flag. Returns the action for a
-/// click, if any.
+/// clicking it opens the bin editor. Returns the action for a click.
 #[allow(clippy::too_many_arguments)]
 fn ram_chip(
     ui: &mut Ui,
@@ -9000,9 +9140,10 @@ fn bin_item(
         );
     }
 
-    if response.clicked() {
+    if response.clicked() && !response.double_clicked() {
         // Ctrl/Shift change the selection; a plain click plays (and collapses
-        // the selection to this bin).
+        // the selection to this bin). The second release of a double-click is
+        // Rename below, not another pick.
         let modifiers = ui.input(|input| input.modifiers);
         if modifiers.ctrl {
             actions.push(Action::Select(bin.id, SelectMode::Toggle));
@@ -9030,7 +9171,9 @@ fn bin_item(
     if response.drag_stopped() {
         actions.push(Action::DragStop);
     }
-    response.context_menu(|ui| {
+    // A container menu sees a secondary click over any child (pill, chip, X,
+    // volume bar), not just the card's own background.
+    response.container_context_menu(|ui| {
         bin_context_menu(
             ui,
             bin,
@@ -9041,7 +9184,6 @@ fn bin_item(
             &mut *actions,
         );
     });
-
     // Name.
     let name = theme::truncate(
         &painter,
@@ -9127,11 +9269,13 @@ fn bin_item(
                 playing,
                 Instant::now(),
             );
+            let font = theme::ui_font(if geometry.volume_compact { 12.0 } else { 12.5 });
+            let label = theme::truncate(&painter, &label, font.clone(), area.width());
             painter.text(
                 area.left_center(),
                 Align2::LEFT_CENTER,
                 label,
-                theme::ui_font(if geometry.volume_compact { 12.0 } else { 12.5 }),
+                font,
                 if missing_count > 0 {
                     theme::amber()
                 } else {
@@ -9529,7 +9673,13 @@ fn tiny_button(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 fn section_line(ui: &mut Ui) {
-    let rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 1.0));
+    // A 1 px rect at a fractional y covers two device rows at half alpha. Snap
+    // to the pixel grid so the rule is a hairline, not a blurry band.
+    let y = ui.cursor().min.y.round();
+    let rect = Rect::from_min_size(
+        Pos2::new(ui.cursor().min.x, y),
+        Vec2::new(ui.available_width(), 1.0),
+    );
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, theme::border_soft());
     ui.allocate_space(rect.size());
@@ -9694,7 +9844,16 @@ fn window_button(ui: &mut Ui, kind: WindowButton, hide_to_tray: bool) -> bool {
                 "Minimize"
             }
         }
-        WindowButton::Maximize => "Maximize",
+        WindowButton::Maximize => {
+            if ui
+                .ctx()
+                .input(|input| input.viewport().maximized.unwrap_or(false))
+            {
+                "Restore"
+            } else {
+                "Maximize"
+            }
+        }
         WindowButton::Close => "Close",
     };
     let response = response.on_hover_text(tooltip);
@@ -9762,7 +9921,7 @@ fn draw_level_bar(painter: &egui::Painter, bar: Rect, db: f32, peak_db: f32) {
         }
     }
     if peak_db > -59.5 {
-        let x = level_x(bar, peak_db);
+        let x = level_x(bar, peak_db).round();
         painter.line_segment(
             [
                 Pos2::new(x, bar.top() - 1.0),
@@ -10404,7 +10563,8 @@ mod tests {
                 &rows,
                 Pos2::new(5.0, 5.0),
                 false,
-                ItemLayout::Grid
+                ItemLayout::Grid,
+                Rect::EVERYTHING
             ),
             Some(DropLanding::Library(4))
         );
@@ -10415,7 +10575,8 @@ mod tests {
                 &rows,
                 Pos2::new(150.0, 150.0),
                 false,
-                ItemLayout::Grid
+                ItemLayout::Grid,
+                Rect::EVERYTHING
             ),
             Some(DropLanding::Merge(9)),
             "the card body merges"
@@ -10427,7 +10588,8 @@ mod tests {
                 &rows,
                 Pos2::new(120.0, 150.0),
                 true,
-                ItemLayout::Grid
+                ItemLayout::Grid,
+                Rect::EVERYTHING
             ),
             Some(DropLanding::Insert {
                 target: 9,
@@ -10442,7 +10604,8 @@ mod tests {
                 &rows,
                 Pos2::new(180.0, 150.0),
                 true,
-                ItemLayout::Grid
+                ItemLayout::Grid,
+                Rect::EVERYTHING
             ),
             Some(DropLanding::Insert {
                 target: 9,
@@ -10457,7 +10620,8 @@ mod tests {
                 &rows,
                 Pos2::new(150.0, 400.0),
                 false,
-                ItemLayout::Grid
+                ItemLayout::Grid,
+                Rect::EVERYTHING
             ),
             Some(DropLanding::Insert {
                 target: 9,
@@ -10472,7 +10636,8 @@ mod tests {
                 &rows,
                 Pos2::new(200.0, 420.0),
                 false,
-                ItemLayout::List
+                ItemLayout::List,
+                Rect::EVERYTHING
             ),
             Some(DropLanding::Merge(9)),
             "a list row is the same card body in List"
@@ -10498,7 +10663,8 @@ mod tests {
                 &[],
                 Pos2::new(110.0, -40.0),
                 false,
-                ItemLayout::Grid
+                ItemLayout::Grid,
+                Rect::EVERYTHING
             ),
             Some(DropLanding::Insert {
                 target: 1,
@@ -10512,7 +10678,8 @@ mod tests {
                 &[],
                 Pos2::new(110.0, 300.0),
                 true,
-                ItemLayout::Grid
+                ItemLayout::Grid,
+                Rect::EVERYTHING
             ),
             Some(DropLanding::Insert {
                 target: 1,
@@ -10520,8 +10687,50 @@ mod tests {
             })
         );
         assert_eq!(
-            drop_landing(&[], &[], &[], Pos2::ZERO, false, ItemLayout::Grid),
+            drop_landing(
+                &[],
+                &[],
+                &[],
+                Pos2::ZERO,
+                false,
+                ItemLayout::Grid,
+                Rect::EVERYTHING
+            ),
             None
+        );
+    }
+
+    #[test]
+    fn a_drop_outside_the_board_view_is_a_cancel() {
+        let cards = vec![(
+            1u64,
+            Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(100.0, 100.0)),
+        )];
+        let view = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(400.0, 400.0));
+        assert_eq!(
+            drop_landing(
+                &[],
+                &cards,
+                &[],
+                Pos2::new(20.0, 200.0),
+                false,
+                ItemLayout::Grid,
+                view
+            ),
+            None,
+            "releasing over the sidebar must not reorder"
+        );
+        assert_eq!(
+            drop_landing(
+                &[],
+                &cards,
+                &[],
+                Pos2::new(150.0, 150.0),
+                false,
+                ItemLayout::Grid,
+                view
+            ),
+            Some(DropLanding::Merge(1))
         );
     }
 

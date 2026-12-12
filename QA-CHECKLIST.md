@@ -95,6 +95,13 @@ landed, so §8 expects no dialog.
       never the same twice in a row; a one-file bin always plays its file.
 - [ ] Card chip: `RAM` / `ARMING` / `DISK` for the **next** pick; only that file is
       preloaded (a one-file bin stays loaded). RAM budget and caps behave as before.
+- [ ] A right-click over the hotkey pill, RAM chip, close X or volume bar opens the
+      **same** card menu as the card background (those were dead zones before the fix).
+- [ ] A very long bin name, file name, hotkey chord and status message truncate inside
+      their own control: nothing paints over the next card, the modal close X stays inside
+      the dialog, and the **Activity log** button never disappears.
+- [ ] A long activity-log line truncates and its `Ns ago` stamp stays visible.
+- [ ] Releasing a card drag over the sidebar, toolbar or status bar changes nothing.
 - [ ] Search finds a bin by its name **and** by any member's file name.
 - [ ] Remove one member from a non-empty bin → it leaves the board; undo restores it in
       place. Remove the last member → the bin disappears and its hotkey is freed; undo
@@ -236,6 +243,10 @@ landed, so §8 expects no dialog.
 ## 15. Modals & keyboard matrix
 
 - [x] All modals (capture, rename, bin editor, delete library, set gain, import confirm, reset confirm, activity log): transparent backdrop (board visible, input blocked, **no dim**), red-hover X, backdrop click cancels, Esc cancels.
+- [ ] **Only the topmost modal closes on Esc**: open the bin editor, click a row's gain value, press Esc once → the gain dialog closes and the editor stays.
+- [ ] With the delete-library **Move to** dropdown open, clicking elsewhere closes only the dropdown, not the dialog.
+- [ ] With a card's context menu open, `Delete`, `Ctrl+G` and `Space` do nothing behind it; the menu's own items still work.
+- [ ] A bin hotkey bound to a bare key (e.g. `T`) does **not** fire while typing `T` into search, rename or a library name; it fires once the board (or another app) has focus.
 - [x] Esc ladder: open a menu → Esc closes it; then Settings → Esc leaves; then search → Esc clears; then (with a selection) Esc clears the selection; then (with audio) Esc stops playback.
 - [x] Activity log: shows load/device/save/hotkey events; capped at 200 entries; **identical consecutive messages collapse** into one refreshed entry; timestamps look right.
 - [x] Shortcuts table from README works as documented (Ctrl+O/F/L/,/Z/Q, Delete, Space, F2, Esc; `Ctrl+Tab`/`Ctrl+Shift+Tab` only with the opt-in on).
@@ -243,7 +254,7 @@ landed, so §8 expects no dialog.
 ## 16. Persistence & recovery
 
 - [x] After all the above: quit, relaunch → **everything** survives (tabs, sounds, order, names, hotkeys, gains, volumes, layout, theme, loop config, device choices, settings toggles).
-- [x] `libraries.json`/`settings.json` are pretty, valid JSON with `version: 2`; a `.bak` exists after saves.
+- [x] `libraries.json` is `version: 3`; `settings.json` is `version: 2`; both are pretty and valid, and a `.bak` exists after saves.
 - [ ] Task-kill the app (`taskkill /F`) while dirty → relaunch: config still loads (recovery from tmp/bak if needed), board intact.
 - [x] Hand-corrupt `settings.json` (write garbage) → launch: defaults with warning logged, original preserved as `settings.json.corrupt` (numbered `.corrupt.2` if one exists).
 - [x] Export/import round-trip after a session with real content → identical board (Section 12 covered this; re-check with final state).

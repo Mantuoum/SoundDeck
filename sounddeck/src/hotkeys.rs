@@ -904,8 +904,8 @@ mod win {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
-        GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::Shell::{
@@ -914,15 +914,15 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, LoadIconW, PostMessageW,
-        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, TrackPopupMenu, TranslateMessage,
-        UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HMENU, IDI_APPLICATION,
-        KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL,
-        WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+        DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetForegroundWindow,
+        GetMessageW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindow, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
+        TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HMENU,
+        IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+        WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+        WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
     };
 
     pub const WAKE_MSG: u32 = WM_APP + 2;
@@ -1178,23 +1178,32 @@ mod win {
                     if is_down {
                         if !keys.contains(vk) {
                             keys.push(vk);
-                            // Modifiers come from the tracked keys, not a second
-                            // live poll that could disagree with them.
-                            let mods = Mods::from_keys(keys.as_slice());
-                            if hook
-                                .stop_all
-                                .map(|hotkey| hotkey.vk == vk && hotkey.mods == mods)
-                                .unwrap_or(false)
-                            {
-                                let _ =
-                                    PostMessageW(Some(hook.hwnd), STOP_MSG, WPARAM(0), LPARAM(0));
-                            } else if let Some(id) = find_binding(&hook.bindings, mods, vk) {
-                                let _ = PostMessageW(
-                                    Some(hook.hwnd),
-                                    PLAY_MSG,
-                                    WPARAM(id as usize),
-                                    LPARAM(0),
-                                );
+                            // A chord typed into one of our own windows belongs to
+                            // the field (search, rename, library name); it must not
+                            // also trigger a bin. The keystroke still passes through.
+                            if !own_window_is_foreground() {
+                                // Modifiers come from the tracked keys, not a second
+                                // live poll that could disagree with them.
+                                let mods = Mods::from_keys(keys.as_slice());
+                                if hook
+                                    .stop_all
+                                    .map(|hotkey| hotkey.vk == vk && hotkey.mods == mods)
+                                    .unwrap_or(false)
+                                {
+                                    let _ = PostMessageW(
+                                        Some(hook.hwnd),
+                                        STOP_MSG,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                } else if let Some(id) = find_binding(&hook.bindings, mods, vk) {
+                                    let _ = PostMessageW(
+                                        Some(hook.hwnd),
+                                        PLAY_MSG,
+                                        WPARAM(id as usize),
+                                        LPARAM(0),
+                                    );
+                                }
                             }
                         }
                     } else {
@@ -1206,6 +1215,19 @@ mod win {
         }
         // Always pass the key through: the focused app sees exactly what was typed.
         CallNextHookEx(None, code, wparam, lparam)
+    }
+
+    /// True when one of this process's windows owns the foreground. A global
+    /// hotkey fires while another app is focused, but a chord typed into
+    /// SoundDeck's own search or rename field must not trigger a bin.
+    unsafe fn own_window_is_foreground() -> bool {
+        let foreground = GetForegroundWindow();
+        if foreground.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(foreground, Some(&mut pid));
+        pid == GetCurrentProcessId()
     }
 
     /// Physical state of one key. Shared by the hook's stuck-key sweep and the

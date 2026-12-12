@@ -467,6 +467,10 @@ full one), `Some(0..=1)` once the probe has reported the duration.
   `now:` member arrive on `BinEvent`.
 - The callback always calls `CallNextHookEx`, so the focused app receives the original
   keystroke. Auto-repeat is ignored per key press until key-up.
+- Before matching, the hook checks `own_window_is_foreground` (foreground window's PID
+  against `GetCurrentProcessId`): a chord typed into SoundDeck's own search, rename or
+  library field is tracked but not dispatched, so the app never triggers itself. Pass-
+  through is unaffected.
 - Held keys live in a `HeldKeys` set, pruned against the OS key state on every event, so
   modifiers are derived from what is physically down and a missed key-up cannot wedge a
   hotkey.
@@ -587,7 +591,9 @@ above-normal so audio still meets its deadlines.
   batch as one undoable unit; the context menu on a multi-selection offers **Move N bins
   to**, **Group N bins…** and **Remove N bins**; dragging a selected card drags the whole
   block, and a block dropped on a card merges all of it. A right-click outside the
-  selection picks that card first.
+  selection picks that card first; the menu itself is a `container_context_menu` on the
+  card, so a secondary click over the pill, chip, close X or volume bar opens it too.
+  Releasing a drag outside the board view (sidebar, toolbar, status bar) cancels it.
 
 ### Settings screen
 
@@ -649,10 +655,14 @@ so the board stays visible without a dim layer and input cannot leak through. Th
 rect the body (board or Settings content) was painted into — so a dialog opened from
 Settings centres on the settings content instead of the window, and take keyboard input
 directly where needed (hotkey capture, the gain field).
+`modal_shell` closes through `ModalResponse::should_close()`: only the topmost modal
+reacts to `Esc`, and a click outside is ignored while one of the modal's own popups is
+open, so closing a `ComboBox` dropdown cannot also dismiss the dialog.
 The delete-library dialog states the bin count and offers move-to-a-library,
 delete-the-bins, or cancel; nothing is applied until a button is pressed. The import
-dialog states the incoming bin/sound/library counts, and `Replace` is the only path into
-`App::apply_import`; the reset dialog only guards `Settings::reset_all`.
+dialog states both the current board's and the incoming file's bin/sound/library counts,
+and `Replace` is the only path into `App::apply_import`; the reset dialog only guards
+`Settings::reset_all`.
 The sidebar divider is painted inside the central-panel layer, not as a separate
 top-level layer, so it can never draw over modals or popups.
 
@@ -859,7 +869,7 @@ cargo build --release
 .\target\release\sounddeck.exe --diag path\to\sound.wav
 ```
 
-- 313 unit tests cover storage recovery/round-trip, version-aware v2→v3 upgrade (main,
+- 314 unit tests cover storage recovery/round-trip, version-aware v2→v3 upgrade (main,
   `.tmp`, `.bak` and bundle v1), id normalisation and duplicate paths, settings-field
   coverage, bundle validation, resampling (chunk invariance), loop streaming (wrap, stop,
   file release, errors), mixer loop gain/wrap/routing, `effective_gain`/`clamp_gain_db`,

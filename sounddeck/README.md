@@ -277,6 +277,11 @@ Global hotkeys use a low-level keyboard hook, so they do not need administrator
 rights. The hook **always passes the key through** to the focused app: `Shift+T`
 types `T` and plays the sound. Auto-repeat fires once per press.
 
+A chord pressed while SoundDeck itself is the focused window does **not** trigger a
+sound: the keystroke belongs to whatever you are typing in (search, rename, a library
+name). Click the board or switch to another app first. This is what keeps a bin bound to
+`T` from firing while you type "T".
+
 **Win chords can be bound, but Windows acts on them too.** They bind from the capture
 dialog like any other chord (the dialog reads the physical keyboard for them, because
 Windows claims the chord before the window ever sees it). Because nothing is swallowed,
