@@ -396,6 +396,18 @@ const fn ctrl_chord(vk: u32) -> Hotkey {
     }
 }
 
+const fn ctrl_shift_chord(vk: u32) -> Hotkey {
+    Hotkey {
+        mods: Mods {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+        },
+        vk,
+    }
+}
+
 const fn alt_chord(vk: u32) -> Hotkey {
     Hotkey {
         mods: Mods {
@@ -437,7 +449,9 @@ const BLOCKED_CHORDS: &[Hotkey] = &[
     ctrl_chord(b'Y' as u32),
     // App-local shortcuts.
     ctrl_chord(b'O' as u32),
+    ctrl_shift_chord(b'O' as u32),
     ctrl_chord(b'F' as u32),
+    ctrl_chord(b'G' as u32),
     ctrl_chord(b'L' as u32),
     ctrl_chord(VK_OEM_COMMA),
     ctrl_chord(b'Q' as u32),

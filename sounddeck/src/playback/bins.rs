@@ -241,9 +241,8 @@ impl Bins {
         }
     }
 
-    /// The stored state of one bin. Used by tests and the bin editor; the card
-    /// reads the whole frame's worth through [`Bins::snapshot`].
-    #[cfg(test)]
+    /// The stored state of one bin. Used by the editor and the editor tests; the
+    /// card reads the whole frame's worth through [`Bins::snapshot`].
     pub fn runtime(&self, bin_id: u64) -> Option<BinRuntime> {
         let registry = self.state.lock().ok()?;
         registry.bins.get(&bin_id).map(runtime_of)
@@ -589,6 +588,26 @@ mod tests {
         assert_eq!(bins.runtime(1).and_then(|state| state.armed), None);
         played(&bins, 1, 2);
         assert_eq!(bins.runtime(1).and_then(|state| state.armed), None);
+    }
+
+    #[test]
+    fn a_tab_switch_disarms_the_old_library_and_arms_the_new_one() {
+        let bins = bins(12);
+        let armable = |id: u64| MemberState {
+            id,
+            present: true,
+            armable: true,
+        };
+        bins.set_bin(1, vec![armable(10)], true);
+        bins.set_bin(2, vec![armable(11)], false);
+        assert_eq!(bins.runtime(1).and_then(|state| state.armed), Some(10));
+        assert_eq!(bins.runtime(2).and_then(|state| state.armed), None);
+
+        // The tab leaves, the other enters: exactly one bin is armed again.
+        bins.set_bin(1, vec![armable(10)], false);
+        bins.set_bin(2, vec![armable(11)], true);
+        assert_eq!(bins.runtime(1).and_then(|state| state.armed), None);
+        assert_eq!(bins.runtime(2).and_then(|state| state.armed), Some(11));
     }
 
     #[test]

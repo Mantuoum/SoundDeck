@@ -266,6 +266,7 @@ impl SettingsTab {
 /// One audio file inside a bin. The card, the name and the hotkey belong to the
 /// bin; a file keeps its own level, trim and preload flag. Its display name is
 /// the file stem, derived from the path and never stored.
+#[derive(Clone)]
 pub struct Sound {
     pub id: u64,
     pub name: String,
@@ -298,6 +299,9 @@ pub struct Bin {
     /// The member this bin started most recently; drives the progress line and
     /// Stop.
     pub playing_member: Option<u64>,
+    /// When that pick happened, so the card can show `now: <file>` for ~2 s after
+    /// the voice ends.
+    pub played_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -436,10 +440,38 @@ struct Marquee {
     additive: bool,
 }
 
-struct UndoDelete {
-    /// The removed bins with their original index in the flat bin list,
-    /// ascending, so one Ctrl+Z restores a whole batch in place.
-    bins: Vec<(Bin, usize)>,
+/// One step of undo. Anything that changes the board's shape (add, remove, merge,
+/// group, move, import, library delete) replaces or clears this slot; volume,
+/// gain, rename, hotkey and preload changes leave it alone.
+enum Undo {
+    /// One or more bins removed together (Delete, or the last member taking its
+    /// bin with it).
+    DeleteBins { bins: Vec<(Bin, usize)> },
+    /// One member removed from a bin that still has others.
+    RemoveMember {
+        bin_id: u64,
+        member: Sound,
+        index: usize,
+    },
+    /// Sources merged into a target; `contributed` lists the member ids the
+    /// target gained, and `borrowed_hotkey` is the chord the target took because
+    /// it had none.
+    Merge {
+        target_id: u64,
+        sources: Vec<UndoSource>,
+        borrowed_hotkey: Option<Hotkey>,
+    },
+    /// Sources grouped into a brand-new bin.
+    Group {
+        new_bin_id: u64,
+        sources: Vec<(Bin, usize)>,
+    },
+}
+
+struct UndoSource {
+    bin: Bin,
+    index: usize,
+    contributed: Vec<u64>,
 }
 
 /// The board's multi-selection: ordered ids plus the Shift+click anchor.
@@ -617,11 +649,29 @@ enum Action {
     Remove(u64),
     /// Remove every selected bin in one undoable batch.
     RemoveSelected,
+    /// Group every selected bin into one new bin (Ctrl+G / context menu).
+    GroupSelected,
     Rename(u64),
     SetHotkey(u64),
     ClearHotkey(u64),
-    /// Toggle every member of a bin (the card's RAM chip).
+    /// Toggle every member of a bin (the context menu's RAM action).
     ToggleRam(u64),
+    /// Open the bin editor.
+    EditBin(u64),
+    /// Append new files to an existing bin (editor's Add sounds…).
+    AddSoundsToBin(u64),
+    /// Remove one member; the last one takes the bin with it.
+    RemoveMember {
+        bin: u64,
+        member: u64,
+    },
+    /// Play one member without touching the bag (editor row click).
+    AuditionMember(u64),
+    /// Flip one member's preload flag (editor toggle).
+    ToggleMemberRam {
+        bin: u64,
+        member: u64,
+    },
     MoveBin(u64, u64),
     /// Move every selected bin to `library_id`.
     MoveSelected(u64),
@@ -703,8 +753,10 @@ pub struct App {
     /// Global stop-all binding, parsed from settings.
     stop_all: Option<Hotkey>,
     renaming: Option<RenameState>,
-    /// Open per-sound trim dialog; its value is pending until OK.
+    /// Open per-file trim dialog; its value is pending until OK.
     gaining: Option<GainState>,
+    /// The bin whose editor is open (its members are edited in place).
+    editing: Option<u64>,
     deleting: Option<DeleteLibraryState>,
     /// A validated config bundle awaiting confirmation (A5).
     importing: Option<ImportState>,
@@ -721,7 +773,7 @@ pub struct App {
     /// frame never waits on a dead network share.
     explorer_tx: Sender<String>,
     explorer_rx: Receiver<String>,
-    undo: Option<UndoDelete>,
+    undo: Option<Undo>,
     last_dir: Option<PathBuf>,
     /// Next ids for new bins and new members. Two spaces, both seeded past
     /// everything on the board.
@@ -926,6 +978,7 @@ impl App {
             stop_all,
             renaming: None,
             gaining: None,
+            editing: None,
             deleting: None,
             importing: None,
             confirm_reset: false,
@@ -1130,6 +1183,7 @@ impl App {
                     if let Some(entry) = self.bins.iter_mut().find(|entry| entry.id == bin) {
                         entry.flash_until = Some(Instant::now() + Duration::from_millis(420));
                         entry.playing_member = Some(member);
+                        entry.played_at = Some(Instant::now());
                     }
                     ctx.request_repaint();
                 }
@@ -1255,6 +1309,10 @@ impl App {
                     let ids = self.selection.ids.clone();
                     self.remove_bins(&ids);
                 }
+                Action::GroupSelected => {
+                    let ids = self.selection.ids.clone();
+                    self.group_bins(&ids);
+                }
                 Action::Rename(id) => {
                     if let Some(bin) = self.bins.iter().find(|bin| bin.id == id) {
                         self.renaming = Some(RenameState {
@@ -1279,6 +1337,19 @@ impl App {
                     }
                 }
                 Action::ToggleRam(id) => self.toggle_bin_ram(id),
+                Action::EditBin(id) => {
+                    self.editing = Some(id);
+                }
+                Action::AddSoundsToBin(id) => self.add_sounds_to_bin(id),
+                Action::RemoveMember { bin, member } => self.remove_member(bin, member),
+                Action::AuditionMember(id) => {
+                    // Auditioning is a plain play: the bag, the last pick and the
+                    // arm all stay where the user left them.
+                    self.playback.play(id);
+                }
+                Action::ToggleMemberRam { bin, member } => {
+                    self.toggle_member_ram(bin, member);
+                }
                 Action::MoveBin(id, library_id) => {
                     self.move_bins_to_library(&[id], library_id);
                 }
@@ -1324,6 +1395,11 @@ impl App {
                     if let Some(drag) = self.drag.take() {
                         let pointer = ctx.input(|i| i.pointer.interact_pos());
                         if let Some(pointer) = pointer {
+                            let alt = ctx.input(|input| input.modifiers.alt);
+                            let layout = match self.cfg.layout {
+                                SoundLayout::Grid => ItemLayout::Grid,
+                                SoundLayout::List => ItemLayout::List,
+                            };
                             // Rects carry ids, so a list that shifted since the
                             // drag started still resolves to the right bin.
                             match drop_landing(
@@ -1331,13 +1407,22 @@ impl App {
                                 &self.card_rects,
                                 &self.row_rects,
                                 pointer,
+                                alt,
+                                layout,
                             ) {
                                 // A tab is the context menu's "Move to" (B11).
                                 Some(DropLanding::Library(library_id)) => {
                                     self.move_bins_to_library(&drag.ids, library_id);
                                 }
-                                Some(DropLanding::Bin(target)) => {
-                                    self.reorder_bins(&drag.ids, target);
+                                Some(DropLanding::Merge(target)) => {
+                                    // Dropping a block on one of its own cards
+                                    // changes nothing.
+                                    if !drag.ids.contains(&target) {
+                                        self.merge_bins_into(target, &drag.ids);
+                                    }
+                                }
+                                Some(DropLanding::Insert { target, side }) => {
+                                    self.reorder_bins(&drag.ids, target, side);
                                 }
                                 None => {}
                             }
@@ -1507,7 +1592,7 @@ impl App {
         };
 
         self.selection.remove_ids(ids);
-        self.undo = Some(UndoDelete { bins: removed });
+        self.undo = Some(Undo::DeleteBins { bins: removed });
         self.sync_active_library();
         self.mark_dirty();
         self.log(
@@ -1521,20 +1606,338 @@ impl App {
             self.log(StatusKind::Info, "Nothing to undo");
             return;
         };
-        let ids = restore_bins(&mut self.bins, &self.playback, undo);
+        match undo {
+            Undo::DeleteBins { bins } => {
+                let ids = restore_bins(&mut self.bins, &self.playback, bins);
+                if let Some(first) = ids.first() {
+                    self.selection.set_single(*first);
+                }
+                self.sync_active_library();
+                self.mark_dirty();
+                if ids.len() == 1 {
+                    self.log(
+                        StatusKind::Success,
+                        format!("Restored \"{}\"", self.bin_name(ids[0])),
+                    );
+                } else {
+                    self.log(StatusKind::Success, format!("Restored {} bins", ids.len()));
+                }
+            }
+            Undo::RemoveMember {
+                bin_id,
+                member,
+                index,
+            } => {
+                let Some(bin) = self.bins.iter_mut().find(|bin| bin.id == bin_id) else {
+                    return;
+                };
+                let index = index.min(bin.members.len());
+                let name = member.name.clone();
+                let bin_name = bin.name.clone();
+                self.playback.register(
+                    member.id,
+                    member.path.clone(),
+                    member.volume,
+                    member.gain_db,
+                );
+                bin.members.insert(index, member);
+                bin.refresh_labels();
+                self.selection.set_single(bin_id);
+                self.sync_active_library();
+                self.mark_dirty();
+                self.log(
+                    StatusKind::Success,
+                    format!("Restored \"{name}\" to \"{bin_name}\""),
+                );
+            }
+            Undo::Merge {
+                target_id,
+                sources,
+                borrowed_hotkey,
+            } => self.undo_merge(target_id, sources, borrowed_hotkey),
+            Undo::Group {
+                new_bin_id,
+                sources,
+            } => self.undo_group(new_bin_id, sources),
+        }
+    }
+
+    /// One Ctrl+Z after a merge: drop the members the target gained, put every
+    /// source bin back at its old index, and give back a chord the target only
+    /// borrowed.
+    fn undo_merge(
+        &mut self,
+        target_id: u64,
+        sources: Vec<UndoSource>,
+        borrowed_hotkey: Option<Hotkey>,
+    ) {
+        let Some(target) = self.bins.iter_mut().find(|bin| bin.id == target_id) else {
+            return;
+        };
+        if let Some(borrowed) = borrowed_hotkey {
+            if target.hotkey == Some(borrowed) {
+                target.hotkey = None;
+                target.refresh_hotkey_label();
+            }
+        }
+        for source in &sources {
+            for id in &source.contributed {
+                target.members.retain(|member| member.id != *id);
+            }
+        }
+        target.refresh_labels();
+
+        let mut sources = sources;
+        sources.sort_by_key(|source| source.index);
+        let mut ids = Vec::new();
+        for source in sources {
+            let index = source.index.min(self.bins.len());
+            let id = source.bin.id;
+            for member in &source.bin.members {
+                self.playback.register(
+                    member.id,
+                    member.path.clone(),
+                    member.volume,
+                    member.gain_db,
+                );
+            }
+            self.bins.insert(index, source.bin);
+            ids.push(id);
+        }
         if let Some(first) = ids.first() {
             self.selection.set_single(*first);
         }
         self.sync_active_library();
         self.mark_dirty();
-        if ids.len() == 1 {
+        self.log(
+            StatusKind::Success,
+            format!("Merge undone - restored {} bin(s)", ids.len()),
+        );
+    }
+
+    /// One Ctrl+Z after a group: the grouped bin disappears and its sources come
+    /// back where they were.
+    fn undo_group(&mut self, new_bin_id: u64, sources: Vec<(Bin, usize)>) {
+        if let Some(index) = self.bins.iter().position(|bin| bin.id == new_bin_id) {
+            self.bins.remove(index);
+        }
+        let mut sources = sources;
+        sources.sort_by_key(|(_, index)| *index);
+        let mut ids = Vec::new();
+        for (bin, index) in sources {
+            let index = index.min(self.bins.len());
+            let id = bin.id;
+            for member in &bin.members {
+                self.playback.register(
+                    member.id,
+                    member.path.clone(),
+                    member.volume,
+                    member.gain_db,
+                );
+            }
+            self.bins.insert(index, bin);
+            ids.push(id);
+        }
+        if let Some(first) = ids.first() {
+            self.selection.set_single(*first);
+        }
+        self.sync_active_library();
+        self.mark_dirty();
+        self.log(
+            StatusKind::Success,
+            format!("Grouping undone - restored {} bins", ids.len()),
+        );
+    }
+
+    fn add_sounds_to_bin(&mut self, bin_id: u64) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Audio files", SUPPORTED_EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .set_title("Add sounds to this bin");
+        if let Some(dir) = self.last_dir.clone() {
+            dialog = dialog.set_directory(dir);
+        } else if let Some(bin) = self.bins.iter().find(|bin| bin.id == bin_id) {
+            if let Some(parent) = bin.members.first().and_then(|member| member.path.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+        }
+        let Some(files) = dialog.pick_files() else {
+            return;
+        };
+        if let Some(parent) = files.first().and_then(|path| path.parent()) {
+            self.last_dir = Some(parent.to_path_buf());
+        }
+        self.append_files_to_bin(bin_id, files);
+    }
+
+    /// Append supported files (or one folder level) to an existing bin, skipping
+    /// anything already on the board.
+    fn append_files_to_bin(&mut self, bin_id: u64, paths: Vec<PathBuf>) {
+        if paths.is_empty() || !self.bins.iter().any(|bin| bin.id == bin_id) {
+            return;
+        }
+        let mut expanded: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&path) {
+                    for entry in entries.flatten() {
+                        let candidate = entry.path();
+                        if candidate.is_file() && is_supported_file(&candidate) {
+                            expanded.push(candidate);
+                        }
+                    }
+                }
+            } else {
+                expanded.push(path);
+            }
+        }
+
+        let mut claimed: HashSet<String> = self
+            .bins
+            .iter()
+            .flat_map(|bin| bin.members.iter())
+            .map(|member| canonical_key(&member.path))
+            .collect();
+        let mut next_member = free_member_id(&self.bins, self.next_member_id);
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut unsupported = 0usize;
+
+        for path in expanded {
+            if !path.is_file() || !is_supported_file(&path) {
+                unsupported += 1;
+                continue;
+            }
+            if !claim_unique(&mut claimed, &path) {
+                skipped += 1;
+                continue;
+            }
+            let id = next_member;
+            next_member += 1;
+            let name = display_name(&path);
+            self.playback.register(id, path.clone(), 1.0, 0.0);
+            if let Some(bin) = self.bins.iter_mut().find(|bin| bin.id == bin_id) {
+                bin.members.push(Sound {
+                    id,
+                    name,
+                    path,
+                    volume: 1.0,
+                    gain_db: 0.0,
+                    ram: false,
+                    path_label: String::new(),
+                });
+                bin.refresh_labels();
+            }
+            added += 1;
+        }
+
+        if added > 0 {
+            self.next_member_id = next_member;
+            self.undo = None;
+            self.sync_active_library();
+            self.mark_dirty();
+            let label = self.bin_name(bin_id);
             self.log(
                 StatusKind::Success,
-                format!("Restored \"{}\"", self.bin_name(ids[0])),
+                format!(
+                    "Added {added} sound{} to \"{label}\"{}{}",
+                    if added == 1 { "" } else { "s" },
+                    if skipped > 0 {
+                        format!(" - skipped {skipped} duplicate(s)")
+                    } else {
+                        String::new()
+                    },
+                    if unsupported > 0 {
+                        format!(" - ignored {unsupported} unsupported file(s)")
+                    } else {
+                        String::new()
+                    }
+                ),
+            );
+        } else if skipped > 0 {
+            self.log(
+                StatusKind::Warning,
+                format!("Already in your library ({skipped} duplicate(s))"),
+            );
+        } else if unsupported > 0 {
+            self.log(
+                StatusKind::Error,
+                format!("No supported audio files found ({unsupported} ignored)"),
+            );
+        }
+    }
+
+    /// Remove one file from a bin. The bin is its only home, so the member leaves
+    /// the board; the last member takes the bin and its hotkey with it.
+    fn remove_member(&mut self, bin_id: u64, member_id: u64) {
+        let Some(bin_index) = self.bins.iter().position(|bin| bin.id == bin_id) else {
+            return;
+        };
+        let Some(member_index) = self
+            .bins
+            .get(bin_index)
+            .and_then(|bin| bin.members.iter().position(|member| member.id == member_id))
+        else {
+            return;
+        };
+        let member = self.bins[bin_index].members.remove(member_index);
+        self.playback.remove(member.id);
+
+        if self.bins[bin_index].members.is_empty() {
+            let bin = self.bins.remove(bin_index);
+            let name = bin.name.clone();
+            self.undo = Some(Undo::DeleteBins {
+                bins: vec![(bin, bin_index)],
+            });
+            self.editing = None;
+            self.log(
+                StatusKind::Warning,
+                format!("Deleted \"{name}\" - its last sound was removed"),
             );
         } else {
-            self.log(StatusKind::Success, format!("Restored {} bins", ids.len()));
+            let bin_name = self.bins[bin_index].name.clone();
+            self.bins[bin_index].refresh_labels();
+            self.undo = Some(Undo::RemoveMember {
+                bin_id,
+                member: member.clone(),
+                index: member_index,
+            });
+            self.log(
+                StatusKind::Info,
+                format!("Removed \"{}\" from \"{bin_name}\"", member.name),
+            );
         }
+        self.sync_active_library();
+        self.mark_dirty();
+    }
+
+    /// Flip one member's preload flag from the editor. Only the armed member is a
+    /// fresh attempt (it may retry a refusal); the rest only change the flag.
+    fn toggle_member_ram(&mut self, bin_id: u64, member_id: u64) {
+        let active = self.active_library;
+        let armed = self
+            .bins_registry
+            .snapshot()
+            .get(&bin_id)
+            .and_then(|runtime| runtime.armed);
+        let (on, is_armed) = {
+            let Some(bin) = self.bins.iter_mut().find(|bin| bin.id == bin_id) else {
+                return;
+            };
+            if !ram_eligible(bin, active) {
+                return;
+            }
+            let Some(member) = bin.members.iter_mut().find(|member| member.id == member_id) else {
+                return;
+            };
+            member.ram = !member.ram;
+            (member.ram, armed == Some(member_id))
+        };
+        if on && is_armed {
+            self.playback.set_retain(member_id, true);
+        }
+        self.mark_dirty();
+        self.refresh_bins();
     }
 
     fn open_file_dialog(&mut self) {
@@ -1786,6 +2189,7 @@ impl App {
                 hotkey_label: None,
                 flash_until: None,
                 playing_member: None,
+                played_at: None,
             };
             bin.refresh_labels();
             self.bins.push(bin);
@@ -1799,7 +2203,10 @@ impl App {
             if let Some(id) = last_id {
                 self.selection.set_single(id);
             }
-            self.sync_hotkeys();
+            // Adding anything invalidates a pending undo: a restore would land at
+            // a stale index.
+            self.undo = None;
+            self.sync_active_library();
             self.mark_dirty();
             self.log(
                 StatusKind::Success,
@@ -2919,9 +3326,20 @@ impl App {
                         // text (the device combo) must not widen every row after it.
                         ui.set_width(ui.available_width());
                         let full = Vec2::new(ui.available_width(), 32.0);
-                        if accent_button(ui, "Load sounds", full).clicked() {
+                        let load = accent_button(ui, "Load sounds", full);
+                        if load.clicked() {
                             self.open_file_dialog();
                         }
+                        load.on_hover_text(
+                            "Add sounds - one card per file (Ctrl+O)\n\
+                             Ctrl+Shift+O adds the chosen files as one bin",
+                        )
+                        .context_menu(|ui| {
+                            if ui.button("Add sounds as one bin...").clicked() {
+                                self.add_sounds_as_one_bin();
+                                ui.close();
+                            }
+                        });
                         ui.add_space(4.0 * gap);
                         self.layout_selector(ui);
 
@@ -3789,6 +4207,8 @@ impl App {
         self.board_scratch.actions = actions;
 
         // Drop files overlay is drawn in update(); this only consumes the drop.
+        // On a card the files join that bin; anywhere else each file becomes its
+        // own one-file bin.
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw
                 .dropped_files
@@ -3797,7 +4217,20 @@ impl App {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.add_files(dropped);
+            let pointer = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+            let target = pointer.and_then(|pointer| {
+                self.card_rects
+                    .iter()
+                    .chain(self.row_rects.iter())
+                    .find(|(_, rect)| rect.contains(pointer))
+                    .map(|(id, _)| *id)
+            });
+            match target {
+                Some(bin_id) => self.append_files_to_bin(bin_id, dropped),
+                None => self.add_files(dropped),
+            }
         }
     }
 
@@ -4266,24 +4699,178 @@ impl App {
         }
     }
 
-    /// Moves a whole dragged block to the target card's slot, keeping the
-    /// block's relative order.
-    ///
-    /// Dropping the block on one of its own cards changes nothing: the block
-    /// already sits where the user dropped it.
-    fn reorder_bins(&mut self, ids: &[u64], target: u64) {
-        let moved = if ids.len() == 1 {
-            // A single drag keeps the old remove-and-insert path exactly.
-            move_bin_to_id(&mut self.bins, ids[0], target)
-        } else {
-            move_block_to_id(&mut self.bins, ids, target)
-        };
-        if moved {
+    /// Moves a whole dragged block to the target card's slot, respecting the
+    /// dropped half. Dropping the block on one of its own cards changes nothing.
+    fn reorder_bins(&mut self, ids: &[u64], target: u64, side: DropSide) {
+        if move_bins_block(&mut self.bins, ids, target, side) {
             if let Some(first) = ids.first() {
                 self.selection.set_single(*first);
             }
+            self.undo = None;
             self.mark_dirty();
         }
+    }
+
+    /// Merge every source bin into `target` (design §10). The target keeps its
+    /// name and hotkey; if it has none it takes the first source chord in tab
+    /// order. One undo step.
+    fn merge_bins_into(&mut self, target_id: u64, source_ids: &[u64]) {
+        let Some(outcome) = merge_into(&mut self.bins, target_id, source_ids) else {
+            return;
+        };
+        self.undo = Some(Undo::Merge {
+            target_id,
+            sources: outcome.sources,
+            borrowed_hotkey: outcome.borrowed_hotkey,
+        });
+        self.selection.set_single(target_id);
+        self.sync_active_library();
+        self.mark_dirty();
+        for line in outcome.lines {
+            self.log(StatusKind::Info, line);
+        }
+    }
+
+    /// Group two or more selected bins into one new bin (design §23). The new bin
+    /// takes the first selected bin's name, position and hotkey; one undo step.
+    fn group_bins(&mut self, ids: &[u64]) {
+        let new_id = free_bin_id(&self.bins, self.next_bin_id);
+        let Some(outcome) = group_into(&mut self.bins, ids, new_id) else {
+            return;
+        };
+        self.next_bin_id = new_id.saturating_add(1);
+        self.undo = Some(Undo::Group {
+            new_bin_id: new_id,
+            sources: outcome.sources,
+        });
+        self.selection.set_single(new_id);
+        self.sync_active_library();
+        self.mark_dirty();
+        let name = self.bin_name(new_id);
+        self.log(
+            StatusKind::Info,
+            format!("Grouped {} bins into \"{name}\"", outcome.count),
+        );
+        self.renaming = Some(RenameState {
+            target: RenameTarget::Bin(new_id),
+            buffer: name,
+            focus: true,
+        });
+    }
+
+    /// Pick any number of files and make one new bin from them (design §23). The
+    /// name comes from their common folder, or `New bin`.
+    fn add_sounds_as_one_bin(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Audio files", SUPPORTED_EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .set_title("Add sounds as one bin");
+        if let Some(dir) = self.last_dir.clone() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(files) = dialog.pick_files() else {
+            return;
+        };
+        if let Some(parent) = files.first().and_then(|path| path.parent()) {
+            self.last_dir = Some(parent.to_path_buf());
+        }
+        self.add_files_as_one_bin(files);
+    }
+
+    fn add_files_as_one_bin(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut expanded: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&path) {
+                    for entry in entries.flatten() {
+                        let candidate = entry.path();
+                        if candidate.is_file() && is_supported_file(&candidate) {
+                            expanded.push(candidate);
+                        }
+                    }
+                }
+            } else {
+                expanded.push(path);
+            }
+        }
+
+        let mut claimed: HashSet<String> = self
+            .bins
+            .iter()
+            .flat_map(|bin| bin.members.iter())
+            .map(|member| canonical_key(&member.path))
+            .collect();
+        let mut next_member = free_member_id(&self.bins, self.next_member_id);
+        let mut members = Vec::new();
+        let mut skipped = 0usize;
+        for path in expanded {
+            if !path.is_file() || !is_supported_file(&path) {
+                continue;
+            }
+            if !claim_unique(&mut claimed, &path) {
+                skipped += 1;
+                continue;
+            }
+            let id = next_member;
+            next_member += 1;
+            let name = display_name(&path);
+            self.playback.register(id, path.clone(), 1.0, 0.0);
+            members.push(Sound {
+                id,
+                name,
+                path,
+                volume: 1.0,
+                gain_db: 0.0,
+                ram: false,
+                path_label: String::new(),
+            });
+        }
+        if members.is_empty() {
+            self.log(
+                StatusKind::Warning,
+                format!("Already in your library ({skipped} duplicate(s))"),
+            );
+            return;
+        }
+
+        let name = common_parent_name(&members).unwrap_or_else(|| "New bin".to_string());
+        let bin_id = free_bin_id(&self.bins, self.next_bin_id);
+        self.next_bin_id = bin_id.saturating_add(1);
+        self.next_member_id = next_member;
+        let count = members.len();
+        let mut bin = Bin {
+            id: bin_id,
+            name: name.clone(),
+            hotkey: None,
+            library_id: self.active_library,
+            members,
+            search_key: String::new(),
+            hotkey_label: None,
+            flash_until: None,
+            playing_member: None,
+            played_at: None,
+        };
+        bin.refresh_labels();
+        self.bins.push(bin);
+        self.selection.set_single(bin_id);
+        self.undo = None;
+        self.sync_active_library();
+        self.mark_dirty();
+        self.log(
+            StatusKind::Success,
+            format!(
+                "Added {count} sound{} as \"{name}\"{}",
+                if count == 1 { "" } else { "s" },
+                if skipped > 0 {
+                    format!(" - skipped {skipped} duplicate(s)")
+                } else {
+                    String::new()
+                }
+            ),
+        );
     }
 
     /// Moves every bin to `library_id` with the context menu's semantics.
@@ -4308,6 +4895,9 @@ impl App {
         if moved == 0 {
             return;
         }
+        // A move changes the board's shape; a pending undo would restore bins at
+        // stale indices.
+        self.undo = None;
         if library_id != active {
             for member in playing {
                 self.engine.stop_sound(member);
@@ -4357,7 +4947,7 @@ impl App {
                         ui.add_sized(
                             [search_width, 32.0],
                             TextEdit::singleline(&mut self.search)
-                                .hint_text("Search sounds...")
+                                .hint_text("Search bins...")
                                 .margin(Margin {
                                     left: 12,
                                     right: 10,
@@ -4494,7 +5084,7 @@ impl App {
         ui.add_space(60.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new(format!("No sounds match \"{}\"", self.search.trim()))
+                RichText::new(format!("No bins match \"{}\"", self.search.trim()))
                     .size(20.0)
                     .color(theme::muted()),
             );
@@ -4508,6 +5098,7 @@ impl App {
     fn modals(&mut self, ctx: &egui::Context) {
         self.capture_modal(ctx);
         self.rename_modal(ctx);
+        self.bin_editor_modal(ctx);
         self.gain_modal(ctx);
         self.delete_library_modal(ctx);
         self.import_modal(ctx);
@@ -5440,6 +6031,193 @@ impl App {
         }
     }
 
+    /// The bin editor (design §13): one row per member with its own level, trim,
+    /// preload flag and relink. Painting borrows the board immutably; every edit
+    /// is an `Action`, applied after the modal returns.
+    fn bin_editor_modal(&mut self, ctx: &egui::Context) {
+        let Some(bin_id) = self.editing else {
+            return;
+        };
+        let Some(bin) = self.bins.iter().find(|bin| bin.id == bin_id) else {
+            self.editing = None;
+            return;
+        };
+
+        let member_ids: Vec<u64> = bin.members.iter().map(|member| member.id).collect();
+        let infos = self.playback.info_map(&member_ids);
+        let runtime = self.bins_registry.runtime(bin_id).unwrap_or_default();
+        let mut close = ctx.input(|input| input.key_pressed(Key::Escape));
+        let mut actions: Vec<Action> = Vec::new();
+        let content = self.content_rect;
+        let title = bin.name.clone();
+
+        modal_shell(
+            ctx,
+            content,
+            Id::unique("bin_editor"),
+            600.0,
+            MODAL_MARGIN,
+            &mut close,
+            |ui, dismiss| {
+                modal_header(ui, &title, Id::unique("bin_editor_close"), dismiss);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let count = bin.members.len();
+                    ui.label(
+                        RichText::new(format!(
+                            "{count} sound{}",
+                            if count == 1 { "" } else { "s" }
+                        ))
+                        .size(11.5)
+                        .color(theme::muted()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if accent_button(ui, "Done", Vec2::new(84.0, 28.0)).clicked() {
+                            *dismiss = true;
+                        }
+                        if ghost_button(ui, "Add sounds...", Vec2::new(124.0, 28.0)).clicked() {
+                            actions.push(Action::AddSoundsToBin(bin_id));
+                        }
+                    });
+                });
+                section_line(ui);
+                ui.add_space(2.0);
+
+                let row_height = 30.0;
+                let max_height = (content.height() - 200.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for member in &bin.members {
+                            let info = infos.get(&member.id).cloned().unwrap_or_default();
+                            let missing = is_missing(&info);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), row_height),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let name_width = (ui.available_width() - 400.0).max(90.0);
+                                    let name = ui.add_sized(
+                                        [name_width, row_height],
+                                        egui::Label::new(
+                                            RichText::new(&member.name).size(12.5).color(
+                                                if missing {
+                                                    theme::mix(theme::text(), theme::red(), 0.4)
+                                                } else {
+                                                    theme::text()
+                                                },
+                                            ),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                    );
+                                    if name.clicked() {
+                                        actions.push(Action::AuditionMember(member.id));
+                                    }
+                                    name.on_hover_text(format!(
+                                        "{}\nClick to audition",
+                                        member.path_label
+                                    ));
+
+                                    let (bar, _) = ui.allocate_exact_size(
+                                        Vec2::new(140.0, 20.0),
+                                        Sense::hover(),
+                                    );
+                                    volume::bar(
+                                        ui,
+                                        bar,
+                                        ui.scope_id().with(("editor_vol", member.id)),
+                                        member.volume,
+                                        |value| actions.push(Action::Volume(member.id, value)),
+                                        true,
+                                    );
+
+                                    if ghost_button_at(
+                                        ui,
+                                        ui.scope_id().with(("editor_gain", member.id)),
+                                        &format_gain_db(member.gain_db),
+                                        Vec2::new(64.0, 24.0),
+                                        theme::muted(),
+                                    )
+                                    .on_hover_text("Set gain")
+                                    .clicked()
+                                    {
+                                        actions.push(Action::SetGain(member.id));
+                                    }
+
+                                    let ram_text = if member.ram { "RAM" } else { "DISK" };
+                                    let ram_color = if member.ram {
+                                        theme::purple()
+                                    } else {
+                                        theme::faint()
+                                    };
+                                    if ghost_button_at(
+                                        ui,
+                                        ui.scope_id().with(("editor_ram", member.id)),
+                                        ram_text,
+                                        Vec2::new(56.0, 24.0),
+                                        ram_color,
+                                    )
+                                    .on_hover_text("Preload this file with the next pick")
+                                    .clicked()
+                                    {
+                                        actions.push(Action::ToggleMemberRam {
+                                            bin: bin_id,
+                                            member: member.id,
+                                        });
+                                    }
+
+                                    if runtime.armed == Some(member.id) {
+                                        ui.label(
+                                            RichText::new("next").size(10.5).color(theme::accent()),
+                                        );
+                                    }
+
+                                    if missing
+                                        && ghost_button_at(
+                                            ui,
+                                            ui.scope_id().with(("editor_locate", member.id)),
+                                            "Locate",
+                                            Vec2::new(60.0, 24.0),
+                                            theme::amber(),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(Action::Locate(member.id));
+                                    }
+
+                                    if ghost_button_at(
+                                        ui,
+                                        ui.scope_id().with(("editor_remove", member.id)),
+                                        "x",
+                                        Vec2::new(26.0, 24.0),
+                                        theme::red(),
+                                    )
+                                    .on_hover_text("Remove from the board")
+                                    .clicked()
+                                    {
+                                        actions.push(Action::RemoveMember {
+                                            bin: bin_id,
+                                            member: member.id,
+                                        });
+                                    }
+                                },
+                            );
+                        }
+                    });
+            },
+        );
+
+        self.handle_actions(&mut actions, ctx);
+        if close || !self.bins.iter().any(|bin| bin.id == bin_id) {
+            self.editing = None;
+        } else {
+            self.editing = Some(bin_id);
+        }
+    }
+
     /// The per-file trim dialog (FR-5.3.17). A value editor, not a live control:
     /// the slider and the numeric field only edit `GainState::db`, and OK is the
     /// one thing that reaches the file — Cancel, Esc, the header X and a backdrop
@@ -5611,6 +6389,86 @@ impl App {
         }
     }
 
+    /// The merge/insertion hint while a card drag is live (design §9): the target
+    /// card tints with `+N`, or a line shows where the block will land. `Alt`
+    /// always shows the line.
+    fn drag_target(&self, ctx: &egui::Context) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let Some(pointer) = ctx.pointer_latest_pos() else {
+            return;
+        };
+        let alt = ctx.input(|input| input.modifiers.alt);
+        let layout = match self.cfg.layout {
+            SoundLayout::Grid => ItemLayout::Grid,
+            SoundLayout::List => ItemLayout::List,
+        };
+        let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("drag_target")));
+        match drop_landing(
+            &self.tab_rects,
+            &self.card_rects,
+            &self.row_rects,
+            pointer,
+            alt,
+            layout,
+        ) {
+            Some(DropLanding::Merge(target)) if !drag.ids.contains(&target) => {
+                if let Some((_, rect)) = self
+                    .card_rects
+                    .iter()
+                    .chain(self.row_rects.iter())
+                    .find(|(id, _)| *id == target)
+                {
+                    let radius = CornerRadius::same(theme::RADIUS_LG);
+                    painter.rect_filled(*rect, radius, theme::alpha(theme::accent(), 36));
+                    painter.rect_stroke(
+                        *rect,
+                        radius,
+                        Stroke::new(2.0_f32, theme::accent()),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("+{}", drag.ids.len()),
+                        theme::medium(22.0),
+                        theme::text(),
+                    );
+                }
+            }
+            Some(DropLanding::Insert { target, side }) => {
+                if let Some((_, rect)) = self
+                    .card_rects
+                    .iter()
+                    .chain(self.row_rects.iter())
+                    .find(|(id, _)| *id == target)
+                {
+                    let (start, end, offset) = match (layout, side) {
+                        (ItemLayout::Grid, DropSide::Before) => {
+                            (rect.left_top(), rect.left_bottom(), Vec2::new(-4.0, 0.0))
+                        }
+                        (ItemLayout::Grid, DropSide::After) => {
+                            (rect.right_top(), rect.right_bottom(), Vec2::new(4.0, 0.0))
+                        }
+                        (ItemLayout::List, DropSide::Before) => {
+                            (rect.left_top(), rect.right_top(), Vec2::new(0.0, -3.0))
+                        }
+                        (ItemLayout::List, DropSide::After) => {
+                            (rect.left_bottom(), rect.right_bottom(), Vec2::new(0.0, 3.0))
+                        }
+                    };
+                    painter.line_segment(
+                        [start + offset, end + offset],
+                        Stroke::new(3.0_f32, theme::accent()),
+                    );
+                }
+            }
+            _ => {}
+        }
+        ctx.request_repaint();
+    }
+
     fn drag_ghost(&mut self, ctx: &egui::Context) {
         let Some(drag) = &self.drag else {
             return;
@@ -5677,7 +6535,7 @@ impl App {
         painter.text(
             screen.center() + Vec2::new(0.0, 28.0),
             Align2::CENTER_CENTER,
-            "WAV / MP3 / OGG / FLAC / M4A / AAC",
+            "Drop on a card to add to that bin, or anywhere else for new bins",
             theme::ui_font(15.0),
             theme::muted(),
         );
@@ -5727,6 +6585,7 @@ impl App {
         self.capture.is_some()
             || self.renaming.is_some()
             || self.gaining.is_some()
+            || self.editing.is_some()
             || self.deleting.is_some()
             || self.importing.is_some()
             || self.confirm_reset
@@ -5830,20 +6689,30 @@ impl App {
             }
         }
 
-        let (open, find, toggle_layout, undo, delete, space, f2) = ctx.input(|i| {
-            (
-                i.modifiers.ctrl && i.key_pressed(Key::O),
-                i.modifiers.ctrl && i.key_pressed(Key::F),
-                i.modifiers.ctrl && i.key_pressed(Key::L),
-                i.modifiers.ctrl && i.key_pressed(Key::Z),
-                i.key_pressed(Key::Delete),
-                i.key_pressed(Key::Space),
-                i.key_pressed(Key::F2),
-            )
-        });
+        let (open, open_one, find, toggle_layout, undo, delete, space, f2, group) =
+            ctx.input(|i| {
+                (
+                    i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::O),
+                    i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::O),
+                    i.modifiers.ctrl && i.key_pressed(Key::F),
+                    i.modifiers.ctrl && i.key_pressed(Key::L),
+                    i.modifiers.ctrl && i.key_pressed(Key::Z),
+                    i.key_pressed(Key::Delete),
+                    i.key_pressed(Key::Space),
+                    i.key_pressed(Key::F2),
+                    i.modifiers.ctrl && i.key_pressed(Key::G),
+                )
+            });
 
         if open {
             self.open_file_dialog();
+        }
+        if open_one {
+            self.add_sounds_as_one_bin();
+        }
+        if group {
+            let ids = self.selection.ids.clone();
+            self.group_bins(&ids);
         }
         if find {
             self.focus_search = true;
@@ -6230,6 +7099,7 @@ impl eframe::App for App {
         );
 
         self.draw_drop_overlay(&ctx);
+        self.drag_target(&ctx);
         self.drag_ghost(&ctx);
         self.modals(&ctx);
 
@@ -6343,6 +7213,166 @@ fn free_member_id(bins: &[Bin], next_id: u64) -> u64 {
     )
 }
 
+/// The folder all members' files share, when they share one, as the name for a
+/// new bin. Mixed folders fall back to `New bin` at the call site.
+fn common_parent_name(members: &[Sound]) -> Option<String> {
+    let first = members.first()?.path.parent()?.to_path_buf();
+    if !members.iter().all(|member| {
+        member
+            .path
+            .parent()
+            .map(|parent| parent == first)
+            .unwrap_or(false)
+    }) {
+        return None;
+    }
+    first
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.trim().is_empty())
+}
+
+struct MergeOutcome {
+    sources: Vec<UndoSource>,
+    borrowed_hotkey: Option<Hotkey>,
+    lines: Vec<String>,
+}
+
+/// Merge every source into `target` (design §10): append members in tab order,
+/// skip duplicate member ids, let a target with no hotkey take the first source
+/// chord, and remove the sources. The caller owns playback, selection and logs.
+fn merge_into(bins: &mut Vec<Bin>, target_id: u64, source_ids: &[u64]) -> Option<MergeOutcome> {
+    let mut indices: Vec<usize> = bins
+        .iter()
+        .enumerate()
+        .filter(|(_, bin)| source_ids.contains(&bin.id) && bin.id != target_id)
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() || !bins.iter().any(|bin| bin.id == target_id) {
+        return None;
+    }
+    indices.sort_unstable();
+    let target_name = bins.iter().find(|bin| bin.id == target_id)?.name.clone();
+
+    let mut sources = Vec::with_capacity(indices.len());
+    let mut borrowed_hotkey = None;
+    let mut lines = Vec::new();
+
+    // Pull the sources out from the highest index down (so the earlier indices
+    // stay valid), then merge them back in tab order.
+    let mut extracted: Vec<(usize, Bin)> = Vec::with_capacity(indices.len());
+    for &index in indices.iter().rev() {
+        extracted.push((index, bins.remove(index)));
+    }
+    extracted.reverse();
+
+    for (index, source) in extracted {
+        let Some(target) = bins.iter_mut().find(|bin| bin.id == target_id) else {
+            bins.insert(index, source);
+            return None;
+        };
+        let mut contributed = Vec::new();
+        let mut duplicates = 0usize;
+        for member in &source.members {
+            if target
+                .members
+                .iter()
+                .any(|existing| existing.id == member.id)
+            {
+                duplicates += 1;
+                continue;
+            }
+            target.members.push(member.clone());
+            contributed.push(member.id);
+        }
+        if target.hotkey.is_none() {
+            if let Some(hotkey) = source.hotkey {
+                target.hotkey = Some(hotkey);
+                target.refresh_hotkey_label();
+                borrowed_hotkey = Some(hotkey);
+            }
+        }
+        target.refresh_labels();
+        let sounds = contributed.len();
+        lines.push(format!(
+            "Merged \"{}\" into \"{target_name}\" ({sounds} sound{}{})",
+            source.name,
+            if sounds == 1 { "" } else { "s" },
+            if duplicates > 0 {
+                format!(", {duplicates} duplicate skipped")
+            } else {
+                String::new()
+            }
+        ));
+        sources.push(UndoSource {
+            bin: source,
+            index,
+            contributed,
+        });
+    }
+
+    Some(MergeOutcome {
+        sources,
+        borrowed_hotkey,
+        lines,
+    })
+}
+
+struct GroupOutcome {
+    sources: Vec<(Bin, usize)>,
+    count: usize,
+}
+
+/// Group the selected bins into `new_id` at the first selected position (design
+/// §23): members in tab order, the first name, library and hotkey. The sources
+/// come back with the undo.
+fn group_into(bins: &mut Vec<Bin>, ids: &[u64], new_id: u64) -> Option<GroupOutcome> {
+    let mut indices: Vec<usize> = bins
+        .iter()
+        .enumerate()
+        .filter(|(_, bin)| ids.contains(&bin.id))
+        .map(|(index, _)| index)
+        .collect();
+    if indices.len() < 2 {
+        return None;
+    }
+    indices.sort_unstable();
+
+    let first_index = indices[0];
+    let new_name = bins[first_index].name.clone();
+    let new_library = bins[first_index].library_id;
+    let new_hotkey = indices.iter().find_map(|&index| bins[index].hotkey);
+    let count = indices.len();
+
+    let mut members: Vec<Sound> = Vec::new();
+    for &index in &indices {
+        members.extend(bins[index].members.iter().cloned());
+    }
+    let mut sources = Vec::with_capacity(count);
+    for &index in indices.iter().rev() {
+        sources.push((bins.remove(index), index));
+    }
+    sources.reverse();
+
+    let mut bin = Bin {
+        id: new_id,
+        name: new_name,
+        hotkey: new_hotkey,
+        library_id: new_library,
+        members,
+        search_key: String::new(),
+        hotkey_label: None,
+        flash_until: None,
+        playing_member: None,
+        played_at: None,
+    };
+    bin.refresh_labels();
+    let insert_at = first_index.min(bins.len());
+    bins.insert(insert_at, bin);
+
+    Some(GroupOutcome { sources, count })
+}
+
 /// A bin's only RAM-eligibility rule (FR-5.3.5 + FR-5.2.5): it needs a hotkey
 /// and it has to be in the library whose hotkeys are bound. Everything else is
 /// streamed from disk, so retention, preloading and the RAM controls all read
@@ -6357,10 +7387,10 @@ fn ram_eligible(bin: &Bin, active_library: u64) -> bool {
 /// The missing flag is judged from the restored path, so a healthy file comes back
 /// healthy (the old code asked the board instead, which no longer held the sound,
 /// and marked every restored sound missing).
-fn restore_bins(bins: &mut Vec<Bin>, playback: &Playback, undo: UndoDelete) -> Vec<u64> {
-    let mut ids = Vec::with_capacity(undo.bins.len());
+fn restore_bins(bins: &mut Vec<Bin>, playback: &Playback, undo: Vec<(Bin, usize)>) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(undo.len());
     // Ascending original indices, inserted in that order, reproduce the list.
-    for (bin, index) in undo.bins {
+    for (bin, index) in undo {
         let index = index.min(bins.len());
         let id = bin.id;
         for member in &bin.members {
@@ -6391,12 +7421,20 @@ fn drop_target(rects: &[(u64, Rect)], pointer: Pos2) -> Option<u64> {
         .map(|(id, _)| *id)
 }
 
-/// What a released card drag lands on: a library tab moves the bin to that
-/// library, a card reorders it inside the current one (B11).
+/// The half of the target the pointer is on: insertion goes before or after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropSide {
+    Before,
+    After,
+}
+
+/// What a released card drag lands on. A tab moves the bins to that library; a
+/// card body merges them into it; `Alt` (or a gap) inserts before/after a card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DropLanding {
     Library(u64),
-    Bin(u64),
+    Merge(u64),
+    Insert { target: u64, side: DropSide },
 }
 
 /// Tabs win over the board: they sit outside it, so there is no overlap to
@@ -6406,13 +7444,54 @@ fn drop_landing(
     cards: &[(u64, Rect)],
     rows: &[(u64, Rect)],
     pointer: Pos2,
+    alt: bool,
+    layout: ItemLayout,
 ) -> Option<DropLanding> {
     if let Some(id) = drop_target(tabs, pointer) {
         return Some(DropLanding::Library(id));
     }
-    drop_target(cards, pointer)
-        .or_else(|| drop_target(rows, pointer))
-        .map(DropLanding::Bin)
+    let items: &[(u64, Rect)] = match layout {
+        ItemLayout::Grid => cards,
+        ItemLayout::List => rows,
+    };
+    if let Some((id, rect)) = items.iter().find(|(_, rect)| rect.contains(pointer)) {
+        if !alt {
+            return Some(DropLanding::Merge(*id));
+        }
+        return Some(DropLanding::Insert {
+            target: *id,
+            side: side_of(rect, pointer, layout),
+        });
+    }
+    // A gap, a margin or the empty area below the grid: insert at the nearest
+    // card boundary in reading order.
+    let (id, rect) = items.iter().min_by(|left, right| {
+        distance2(left.1.center(), pointer)
+            .partial_cmp(&distance2(right.1.center(), pointer))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })?;
+    Some(DropLanding::Insert {
+        target: *id,
+        side: side_of(rect, pointer, layout),
+    })
+}
+
+fn side_of(rect: &Rect, pointer: Pos2, layout: ItemLayout) -> DropSide {
+    let center = rect.center();
+    let before = match layout {
+        ItemLayout::Grid => pointer.x < center.x,
+        ItemLayout::List => pointer.y < center.y,
+    };
+    if before {
+        DropSide::Before
+    } else {
+        DropSide::After
+    }
+}
+
+fn distance2(center: Pos2, pointer: Pos2) -> f32 {
+    let delta = center - pointer;
+    delta.x * delta.x + delta.y * delta.y
 }
 
 /// The library `step` tabs away from `active`, wrapping at both ends. `None`
@@ -6427,40 +7506,17 @@ fn cycle_library(libraries: &[Library], active: u64, step: isize) -> Option<u64>
     libraries.get(next).map(|library| library.id)
 }
 
-/// Move `id` to `target`'s position, keeping every other bin in order. Returns
-/// whether anything moved; a source or target that left the board is skipped.
-fn move_bin_to_id(bins: &mut Vec<Bin>, id: u64, target: u64) -> bool {
-    let (Some(from), Some(to)) = (
-        bins.iter().position(|bin| bin.id == id),
-        bins.iter().position(|bin| bin.id == target),
-    ) else {
-        return false;
-    };
-    if from == to {
+/// Move `ids` as one block so it sits before or after `target`, keeping the
+/// block's relative order. Returns whether the board actually changed; a target
+/// inside the block or missing from the board is skipped.
+fn move_bins_block(bins: &mut Vec<Bin>, ids: &[u64], target: u64, side: DropSide) -> bool {
+    if ids.is_empty() || ids.contains(&target) {
         return false;
     }
-    let bin = bins.remove(from);
-    bins.insert(to, bin);
-    true
-}
-
-/// Moves `ids` as one block to `target`'s slot, using the same rule as a single
-/// drag: a block dragged right lands after the card it was dropped on, one
-/// dragged left lands before it.
-///
-/// Returns false — and leaves the board untouched — when there is nothing to do:
-/// fewer than two ids, a target inside the block, or a target that is not on the
-/// board.
-fn move_block_to_id(bins: &mut Vec<Bin>, ids: &[u64], target: u64) -> bool {
-    if ids.len() < 2 || ids.contains(&target) {
+    if !bins.iter().any(|bin| bin.id == target) {
         return false;
     }
-    let Some(target_index) = bins.iter().position(|bin| bin.id == target) else {
-        return false;
-    };
-    let Some(first) = bins.iter().position(|bin| ids.contains(&bin.id)) else {
-        return false;
-    };
+    let before: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
     let mut moved: Vec<Bin> = Vec::with_capacity(ids.len());
     let mut rest: Vec<Bin> = Vec::with_capacity(bins.len());
     for bin in bins.drain(..) {
@@ -6477,12 +7533,13 @@ fn move_block_to_id(bins: &mut Vec<Bin>, ids: &[u64], target: u64) -> bool {
         *bins = rest;
         return false;
     };
-    let insert_at = position + usize::from(first < target_index);
+    let insert_at = position + usize::from(side == DropSide::After);
     for (offset, bin) in moved.into_iter().enumerate() {
         rest.insert(insert_at + offset, bin);
     }
+    let after: Vec<u64> = rest.iter().map(|bin| bin.id).collect();
     *bins = rest;
-    true
+    before != after
 }
 
 /// The `Deleted "<name>"` line for a library deletion: the name, plus the note the
@@ -7582,15 +8639,15 @@ fn ram_chip(
     let clicked = chip.clicked();
     if chip.hovered() {
         chip.on_hover_text(if missing {
-            "Every sound in this bin is missing"
+            "Every sound in this bin is missing - click to edit the bin"
         } else if loading {
-            "Loading the next pick into RAM"
+            "The next pick is loading into RAM - click to edit the bin"
         } else if loaded {
-            "The next pick is in RAM - click to play from disk"
+            "The next pick is in RAM - click to edit the bin"
         } else if refused {
             "The next pick is too big or over the preload budget - it streams from disk"
         } else if has_hotkey {
-            "The next pick plays from disk - click to keep it in RAM"
+            "The next pick plays from disk - click to edit the bin"
         } else {
             "Give this bin a hotkey to preload it"
         });
@@ -7598,14 +8655,7 @@ fn ram_chip(
     if !clicked {
         return None;
     }
-    if missing {
-        // Only a one-file bin can point Locate at the file that is gone.
-        if bin.members.len() == 1 {
-            return Some(Action::Locate(bin.members[0].id));
-        }
-        return None;
-    }
-    has_hotkey.then_some(Action::ToggleRam(bin.id))
+    Some(Action::EditBin(bin.id))
 }
 
 /// Accent wash for icon-only buttons, driven by an already-tweened hover value.
@@ -7854,6 +8904,35 @@ fn item_geometry(
     }
 }
 
+/// The multi-file card's detail line: `now: <file>` for ~2 s after a pick (and
+/// while it is still sounding), otherwise the count and any missing members. A
+/// one-file card keeps its volume bar and never uses this.
+fn bin_summary(
+    bin: &Bin,
+    last_played: Option<u64>,
+    missing: usize,
+    playing: bool,
+    now: Instant,
+) -> String {
+    let recent = playing
+        || bin
+            .played_at
+            .map(|at| now.duration_since(at) < Duration::from_secs(2))
+            .unwrap_or(false);
+    if recent {
+        if let Some(member) =
+            last_played.and_then(|id| bin.members.iter().find(|member| member.id == id))
+        {
+            return format!("now: {}", member.name);
+        }
+    }
+    if missing > 0 {
+        format!("{} sounds - {} missing", bin.members.len(), missing)
+    } else {
+        format!("{} sounds", bin.members.len())
+    }
+}
+
 /// One bin item for both the grid and the list. Painting follows the list's
 /// order (name, pill, chip, close, volume, progress); the layouts never overlap
 /// those rects, so the order is invisible. Actions are appended to the caller's
@@ -8039,12 +9118,15 @@ fn bin_item(
             );
         } else {
             // Volume is per file, so a multi-file card has no single value to
-            // show: the row states the count (and any missing ones) instead.
-            let label = if missing_count > 0 {
-                format!("{} sounds - {missing_count} missing", bin.members.len())
-            } else {
-                format!("{} sounds", bin.members.len())
-            };
+            // show: the row states the count, the last pick for a moment, or the
+            // missing count.
+            let label = bin_summary(
+                bin,
+                runtime.and_then(|runtime| runtime.last_played),
+                missing_count,
+                playing,
+                Instant::now(),
+            );
             painter.text(
                 area.left_center(),
                 Align2::LEFT_CENTER,
@@ -8088,7 +9170,14 @@ fn bin_item(
                 _ => bin.members[0].path_label.clone(),
             }
         } else {
-            format!("{} sounds in this bin", bin.members.len())
+            let mut tip = format!("{} sounds in this bin", bin.members.len());
+            for member in &bin.members {
+                if infos.get(&member.id).map(is_missing).unwrap_or(false) {
+                    tip.push('\n');
+                    tip.push_str(&member.name);
+                }
+            }
+            tip
         };
         response = response.on_hover_text(tooltip);
     }
@@ -8121,6 +9210,14 @@ fn bin_context_menu(
                 }
             });
         }
+        if selected_count >= 2
+            && ui
+                .button(format!("Group {selected_count} bins..."))
+                .clicked()
+        {
+            actions.push(Action::GroupSelected);
+            ui.close();
+        }
         ui.separator();
         if ui
             .button(RichText::new(format!("Remove {selected_count} bins")).color(theme::red()))
@@ -8140,6 +9237,10 @@ fn bin_context_menu(
     }
     if ui.button("Stop").clicked() {
         actions.push(Action::Stop(bin.id));
+        ui.close();
+    }
+    if ui.button("Edit bin...").clicked() {
+        actions.push(Action::EditBin(bin.id));
         ui.close();
     }
     ui.separator();
@@ -9110,6 +10211,7 @@ fn build_board(
                 hotkey_label: None,
                 flash_until: None,
                 playing_member: None,
+                played_at: None,
             };
             entry.refresh_labels();
             bins.push(entry);
@@ -9150,6 +10252,7 @@ mod tests {
             hotkey_label: None,
             flash_until: None,
             playing_member: None,
+            played_at: None,
         };
         bin.refresh_labels();
         bin
@@ -9183,13 +10286,7 @@ mod tests {
         present.members[0].path = path.clone();
         let mut bins = Vec::new();
         assert_eq!(
-            restore_bins(
-                &mut bins,
-                &playback,
-                UndoDelete {
-                    bins: vec![(present, 0)],
-                }
-            ),
+            restore_bins(&mut bins, &playback, vec![(present, 0)]),
             vec![11]
         );
         let info = playback.info(11);
@@ -9201,13 +10298,7 @@ mod tests {
         let gone = std::env::temp_dir().join("sounddeck-test-undo-gone.wav");
         let mut absent = bin_with_id(12);
         absent.members[0].path = gone;
-        let ids = restore_bins(
-            &mut bins,
-            &playback,
-            UndoDelete {
-                bins: vec![(absent, 1)],
-            },
-        );
+        let ids = restore_bins(&mut bins, &playback, vec![(absent, 1)]);
         assert_eq!(ids, vec![12]);
         assert!(playback.info(12).missing);
         assert_eq!(bins.len(), 2, "both bins are on the board again");
@@ -9232,7 +10323,7 @@ mod tests {
             vec![1, 3]
         );
 
-        let ids = restore_bins(&mut bins, &playback, UndoDelete { bins: removed });
+        let ids = restore_bins(&mut bins, &playback, removed);
         assert_eq!(ids, vec![2, 4]);
         assert_eq!(
             bins.iter().map(|bin| bin.id).collect::<Vec<_>>(),
@@ -9292,35 +10383,144 @@ mod tests {
         assert_eq!(drop_target(&[], Pos2::ZERO), None);
     }
 
-    /// A tab is a move-to-library, a card is a reorder; tabs are outside the
-    /// board so the two can never fight over one point (B11).
+    /// A tab is a move-to-library; a card body merges; `Alt` (or a gap) inserts
+    /// before/after. Tabs are outside the board so the two never fight (B11).
     #[test]
     fn a_drop_on_a_library_tab_resolves_that_library() {
         let tabs = vec![(4u64, Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0)))];
         let cards = vec![(
             9u64,
-            Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::splat(10.0)),
+            Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(100.0)),
         )];
         let rows = vec![(
             9u64,
-            Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::splat(10.0)),
+            Rect::from_min_size(Pos2::new(40.0, 400.0), Vec2::new(400.0, 40.0)),
         )];
 
         assert_eq!(
-            drop_landing(&tabs, &cards, &rows, Pos2::new(5.0, 5.0)),
+            drop_landing(
+                &tabs,
+                &cards,
+                &rows,
+                Pos2::new(5.0, 5.0),
+                false,
+                ItemLayout::Grid
+            ),
             Some(DropLanding::Library(4))
         );
         assert_eq!(
-            drop_landing(&tabs, &cards, &rows, Pos2::new(25.0, 25.0)),
-            Some(DropLanding::Bin(9))
+            drop_landing(
+                &tabs,
+                &cards,
+                &rows,
+                Pos2::new(150.0, 150.0),
+                false,
+                ItemLayout::Grid
+            ),
+            Some(DropLanding::Merge(9)),
+            "the card body merges"
         );
         assert_eq!(
-            drop_landing(&tabs, &cards, &rows, Pos2::new(45.0, 45.0)),
-            Some(DropLanding::Bin(9)),
-            "a list row is the same reorder target a card is"
+            drop_landing(
+                &tabs,
+                &cards,
+                &rows,
+                Pos2::new(120.0, 150.0),
+                true,
+                ItemLayout::Grid
+            ),
+            Some(DropLanding::Insert {
+                target: 9,
+                side: DropSide::Before
+            }),
+            "Alt on the left half inserts before"
         );
         assert_eq!(
-            drop_landing(&tabs, &cards, &rows, Pos2::new(300.0, 300.0)),
+            drop_landing(
+                &tabs,
+                &cards,
+                &rows,
+                Pos2::new(180.0, 150.0),
+                true,
+                ItemLayout::Grid
+            ),
+            Some(DropLanding::Insert {
+                target: 9,
+                side: DropSide::After
+            }),
+            "Alt on the right half inserts after"
+        );
+        assert_eq!(
+            drop_landing(
+                &tabs,
+                &cards,
+                &rows,
+                Pos2::new(150.0, 400.0),
+                false,
+                ItemLayout::Grid
+            ),
+            Some(DropLanding::Insert {
+                target: 9,
+                side: DropSide::After
+            }),
+            "the empty area below appends"
+        );
+        assert_eq!(
+            drop_landing(
+                &tabs,
+                &cards,
+                &rows,
+                Pos2::new(200.0, 420.0),
+                false,
+                ItemLayout::List
+            ),
+            Some(DropLanding::Merge(9)),
+            "a list row is the same card body in List"
+        );
+    }
+
+    #[test]
+    fn a_drop_outside_every_card_inserts_at_the_nearest_edge() {
+        let cards = vec![
+            (
+                1u64,
+                Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(100.0, 100.0)),
+            ),
+            (
+                2u64,
+                Rect::from_min_size(Pos2::new(120.0, 0.0), Vec2::new(100.0, 100.0)),
+            ),
+        ];
+        assert_eq!(
+            drop_landing(
+                &[],
+                &cards,
+                &[],
+                Pos2::new(110.0, -40.0),
+                false,
+                ItemLayout::Grid
+            ),
+            Some(DropLanding::Insert {
+                target: 1,
+                side: DropSide::After
+            })
+        );
+        assert_eq!(
+            drop_landing(
+                &[],
+                &cards,
+                &[],
+                Pos2::new(110.0, 300.0),
+                true,
+                ItemLayout::Grid
+            ),
+            Some(DropLanding::Insert {
+                target: 1,
+                side: DropSide::After
+            })
+        );
+        assert_eq!(
+            drop_landing(&[], &[], &[], Pos2::ZERO, false, ItemLayout::Grid),
             None
         );
     }
@@ -9408,19 +10608,21 @@ mod tests {
     #[test]
     fn moving_a_bin_keeps_the_rest_in_order() {
         let mut bins = vec![bin_with_id(1), bin_with_id(2), bin_with_id(3)];
-        // Dropping onto id 3 inserts at its pre-removal index, exactly as the old
-        // index-based code did.
-        assert!(move_bin_to_id(&mut bins, 1, 3));
+        // Dropping after 3 puts the bin at the end, keeping the rest in order.
+        assert!(move_bins_block(&mut bins, &[1], 3, DropSide::After));
         let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![2, 3, 1]);
 
-        assert!(!move_bin_to_id(&mut bins, 1, 1), "a self-drop is a no-op");
         assert!(
-            !move_bin_to_id(&mut bins, 99, 2),
+            !move_bins_block(&mut bins, &[1], 1, DropSide::Before),
+            "a self-drop is a no-op"
+        );
+        assert!(
+            !move_bins_block(&mut bins, &[99], 2, DropSide::After),
             "a stale source is skipped"
         );
         assert!(
-            !move_bin_to_id(&mut bins, 2, 99),
+            !move_bins_block(&mut bins, &[2], 99, DropSide::After),
             "a stale target is skipped"
         );
         let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
@@ -9436,7 +10638,7 @@ mod tests {
             bin_with_id(4),
         ];
         assert!(
-            !move_block_to_id(&mut bins, &[2, 3], 3),
+            !move_bins_block(&mut bins, &[2, 3], 3, DropSide::After),
             "the target is inside the block"
         );
         let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
@@ -9451,7 +10653,7 @@ mod tests {
             bin_with_id(3),
             bin_with_id(4),
         ];
-        assert!(move_block_to_id(&mut bins, &[1, 2], 4));
+        assert!(move_bins_block(&mut bins, &[1, 2], 4, DropSide::After));
         let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![3, 4, 1, 2]);
     }
@@ -9464,7 +10666,7 @@ mod tests {
             bin_with_id(3),
             bin_with_id(4),
         ];
-        assert!(move_block_to_id(&mut bins, &[3, 4], 1));
+        assert!(move_bins_block(&mut bins, &[3, 4], 1, DropSide::Before));
         let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![3, 4, 1, 2]);
     }
@@ -9472,7 +10674,7 @@ mod tests {
     #[test]
     fn a_block_with_a_stale_target_is_skipped() {
         let mut bins = vec![bin_with_id(1), bin_with_id(2), bin_with_id(3)];
-        assert!(!move_block_to_id(&mut bins, &[1, 2], 99));
+        assert!(!move_bins_block(&mut bins, &[1, 2], 99, DropSide::After));
         let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![1, 2, 3], "a stale drop never reorders");
     }
@@ -10310,6 +11512,189 @@ mod tests {
         assert_eq!(
             library_deleted_line("Temp", Some("moved 3 bins to \"Main\"")),
             "Deleted \"Temp\" - moved 3 bins to \"Main\""
+        );
+    }
+
+    #[test]
+    fn a_multi_file_card_names_the_last_pick_then_the_count() {
+        let mut bin = bound_bin();
+        let mut second = bound_member();
+        second.id = 8;
+        second.name = "Second".into();
+        bin.members.push(second);
+        let now = Instant::now();
+
+        assert_eq!(bin_summary(&bin, None, 0, false, now), "2 sounds");
+        assert_eq!(
+            bin_summary(&bin, Some(8), 0, true, now),
+            "now: Second",
+            "a sounding pick is named"
+        );
+        bin.played_at = Some(now);
+        assert_eq!(
+            bin_summary(&bin, Some(8), 0, false, now + Duration::from_secs(3)),
+            "2 sounds",
+            "the detail line reverts after ~2 s"
+        );
+        assert_eq!(
+            bin_summary(&bin, Some(8), 1, false, now + Duration::from_secs(3)),
+            "2 sounds - 1 missing"
+        );
+    }
+
+    #[test]
+    fn search_matches_a_bin_by_name_and_member_stem() {
+        let mut bin = bound_bin();
+        bin.name = "Laughs".into();
+        bin.members[0].name = "laugh-01".into();
+        let mut second = bound_member();
+        second.id = 8;
+        second.name = "giggle".into();
+        bin.members.push(second);
+        bin.refresh_labels();
+
+        assert!(bin.search_key.contains("laughs"));
+        assert!(bin.search_key.contains("laugh-01"));
+        assert!(bin.search_key.contains("giggle"));
+    }
+
+    #[test]
+    fn merging_keeps_the_target_name_and_takes_a_missing_hotkey() {
+        let mut target = bin_with_id(1);
+        target.name = "Target".into();
+        target.hotkey = None;
+        let mut source = bin_with_id(2);
+        source.name = "Source".into();
+        source.hotkey = Some(Hotkey::parse("Ctrl+2").expect("hotkey parses"));
+        let mut bins = vec![target, source, bin_with_id(3)];
+
+        let outcome = merge_into(&mut bins, 1, &[2]).expect("merge");
+
+        assert_eq!(bins.len(), 2, "the source leaves the board");
+        let target = &bins[0];
+        assert_eq!(target.name, "Target", "the target keeps its name");
+        assert_eq!(
+            target.hotkey.map(|hotkey| hotkey.label()).as_deref(),
+            Some("Ctrl+2"),
+            "a target with no hotkey takes the source's"
+        );
+        assert_eq!(
+            target
+                .members
+                .iter()
+                .map(|member| member.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "members append in source order"
+        );
+        assert_eq!(
+            outcome
+                .borrowed_hotkey
+                .map(|hotkey| hotkey.label())
+                .as_deref(),
+            Some("Ctrl+2")
+        );
+        assert_eq!(outcome.sources[0].index, 1);
+        assert_eq!(outcome.sources[0].contributed, vec![2]);
+    }
+
+    #[test]
+    fn merging_never_overwrites_the_target_hotkey() {
+        let mut target = bin_with_id(1);
+        target.hotkey = Some(Hotkey::parse("Ctrl+1").expect("hotkey parses"));
+        let mut source = bin_with_id(2);
+        source.hotkey = Some(Hotkey::parse("Ctrl+2").expect("hotkey parses"));
+        let mut bins = vec![target, source];
+
+        let outcome = merge_into(&mut bins, 1, &[2]).expect("merge");
+        assert_eq!(
+            bins[0].hotkey.map(|hotkey| hotkey.label()).as_deref(),
+            Some("Ctrl+1")
+        );
+        assert_eq!(outcome.borrowed_hotkey, None);
+    }
+
+    #[test]
+    fn merging_a_block_appends_every_member_in_tab_order() {
+        let mut target = bin_with_id(10);
+        target.name = "Target".into();
+        let mut bins = vec![target, bin_with_id(1), bin_with_id(2), bin_with_id(3)];
+        let outcome = merge_into(&mut bins, 10, &[3, 1, 2]).expect("block merge");
+        assert_eq!(bins.len(), 1);
+        assert_eq!(
+            bins[0]
+                .members
+                .iter()
+                .map(|member| member.id)
+                .collect::<Vec<_>>(),
+            vec![10, 1, 2, 3],
+            "tab order, not click order"
+        );
+        assert_eq!(outcome.sources.len(), 3);
+    }
+
+    #[test]
+    fn grouping_takes_the_first_name_position_and_hotkey() {
+        let mut first = bin_with_id(5);
+        first.name = "First".into();
+        first.hotkey = Some(Hotkey::parse("Ctrl+1").expect("hotkey parses"));
+        let mut second = bin_with_id(2);
+        second.name = "Second".into();
+        let mut bins = vec![bin_with_id(9), first, second];
+
+        let outcome = group_into(&mut bins, &[2, 5], 20).expect("group");
+
+        assert_eq!(outcome.count, 2);
+        assert_eq!(bins.len(), 2);
+        let grouped = bins.iter().find(|bin| bin.id == 20).expect("new bin");
+        assert_eq!(grouped.name, "First");
+        assert_eq!(
+            grouped.hotkey.map(|hotkey| hotkey.label()).as_deref(),
+            Some("Ctrl+1")
+        );
+        assert_eq!(
+            grouped
+                .members
+                .iter()
+                .map(|member| member.id)
+                .collect::<Vec<_>>(),
+            vec![5, 2],
+            "members in tab order"
+        );
+        assert_eq!(
+            bins.iter().position(|bin| bin.id == 20),
+            Some(1),
+            "the first selected position"
+        );
+        assert_eq!(outcome.sources.len(), 2);
+    }
+
+    #[test]
+    fn grouping_fewer_than_two_bins_is_refused() {
+        let mut bins = vec![bin_with_id(1), bin_with_id(2)];
+        assert!(group_into(&mut bins, &[1], 9).is_none());
+        assert_eq!(bins.len(), 2);
+    }
+
+    #[test]
+    fn a_shared_folder_names_a_new_bin() {
+        let member = |id, dir: &str, file: &str| Sound {
+            id,
+            name: file.into(),
+            path: PathBuf::from(dir).join(file),
+            volume: 1.0,
+            gain_db: 0.0,
+            ram: false,
+            path_label: String::new(),
+        };
+        assert_eq!(
+            common_parent_name(&[member(1, "laughs", "a.wav"), member(2, "laughs", "b.wav")])
+                .as_deref(),
+            Some("laughs")
+        );
+        assert_eq!(
+            common_parent_name(&[member(1, "laughs", "a.wav"), member(2, "airs", "b.wav")]),
+            None
         );
     }
 }
