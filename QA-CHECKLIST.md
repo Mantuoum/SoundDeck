@@ -1,6 +1,7 @@
 # SoundDeck — manual QA checklist
 
-**Last checked:** v0.6.0 build, but the walk itself is the 2026-10-28 annotated v0.4.0
+**Last checked:** v0.7.0 bins build (the new §3a is not walked yet); the rest of the walk
+is the 2026-10-28 annotated v0.4.0 pass.
 pass; the items below were reconciled with the code on 2026-12-04. Full passes run every
 few versions, not every version (see AGENTS.md §7, QA loop).
 
@@ -16,7 +17,7 @@ landed, so §8 expects no dialog.
       the board itself can go.)
 - [x] Test at 960×540 and once more at 1200×800; note the window scale you use (SPEC
       targets 100 %; other factors = usable, not pixel-perfect).
-- [x] You are running `review\SoundDeck.exe` = build 0.6.0 (Settings → General must say 0.6.0).
+- [x] You are running `review\SoundDeck.exe` = build 0.7.0 (Settings → General must say 0.7.0).
 
 **Known nuances — expected, not bugs**
 
@@ -59,10 +60,47 @@ landed, so §8 expects no dialog.
 ## 3. Adding sounds
 
 - [x] Sidebar **Load sounds** and **Ctrl+O** both open the file dialog; multi-select several files → all appear as cards named after the file stem; one summary line in the status bar.
+- [ ] `Ctrl+Shift+O` (or right-click **Load sounds** → **Add sounds as one bin…**) → the chosen files appear as one card named after their folder.
 - [x] Drop files anywhere on the board → same result. Drop a **folder** → its supported audio files are added.
 - [x] Add the same file again (or via a different path spelling) → skipped as duplicate (summary says so), no second card.
 - [x] Add an unsupported file (e.g. `.txt`/`.zip`) → skipped, counted in the summary.
 - [x] Long/odd names (very long name, emoji) → card name truncates with "…" and never breaks layout.
+
+## 3a. Bins (0.7.0 only)
+
+- [ ] **Migration**: start with a 0.6.0 `config/` → every old card is a one-file bin with
+      the same name, hotkey, volume, gain and RAM flag; `libraries.json` is rewritten as
+      v3 and the old file is kept as `libraries.json.bak`.
+- [ ] `Ctrl+Shift+O` with several files → **one** card named after their shared folder
+      (else `New bin`), selected, rename dialog NOT opened; with one file → a normal
+      one-file bin; mixed folders → `New bin`.
+- [ ] `Ctrl+G` with 2+ bins selected → one new bin at the first selected position, its
+      name and hotkey, members in tab order, rename dialog open and prefilled; one `Ctrl+Z`
+      restores the sources.
+- [ ] Drag a bin onto a card body → the target tints with `+N`; drop merges the members
+      (target keeps its name/hotkey; if it had no hotkey it takes the source's); source
+      cards disappear; one log line; one `Ctrl+Z` restores them.
+- [ ] Hold **Alt** over a card → an insertion line appears; drop inserts before/after by
+      the pointer half. A gap or the empty area below the grid also inserts.
+- [ ] Drop a block on one of its own cards → nothing happens. Drop a block on another card
+      → every selected bin merges into it.
+- [ ] Drop a file or folder on a card → it is appended to that bin (duplicates skipped);
+      elsewhere on the board → one-file bins, as before.
+- [ ] **Edit bin…** (or the RAM chip) opens the editor: one row per file; clicking a row's
+      name auditions that file without changing the next pick; volume, gain, preload,
+      Locate and remove each act on the right row. `Add sounds…` appends; `Done` closes.
+- [ ] A multi-file card shows `N sounds` where the bar sits and `now: <file>` while a pick
+      sounds (and ~2 s after); the progress line and Stop follow the playing member.
+- [ ] A bin with a hotkey plays a **different** file each press until its set is exhausted,
+      never the same twice in a row; a one-file bin always plays its file.
+- [ ] Card chip: `RAM` / `ARMING` / `DISK` for the **next** pick; only that file is
+      preloaded (a one-file bin stays loaded). RAM budget and caps behave as before.
+- [ ] Search finds a bin by its name **and** by any member's file name.
+- [ ] Remove one member from a non-empty bin → it leaves the board; undo restores it in
+      place. Remove the last member → the bin disappears and its hotkey is freed; undo
+      restores the bin.
+- [ ] `Ctrl+G` and `Ctrl+Shift+O` are **refused** as sound hotkeys (system shortcut
+      message), like the other board shortcuts.
 
 ## 4. Playing & audio (the core loop)
 
@@ -185,7 +223,7 @@ landed, so §8 expects no dialog.
 
 ## 14. RAM / preload behaviour
 
-- [x] Settings → Playback → **Memory → Show RAM state ON** → cards show chips; toolbar pill shows counts; all reflect **actual** state (loaded vs streaming), not intent. The **Cache** status card mirrors the counts.
+- [x] Settings → Playback → **Memory → Show RAM state ON** → cards show chips; toolbar pill shows counts; all reflect **actual** state (loaded vs streaming), not intent. The **Cache** status card mirrors the counts. *(0.7.0: the chip is the bin's **next** pick; only that file is resident, and a one-file bin stays loaded.)*
 - [ ] **RAM budget** slider: set 16 MB → the cache trims to 16 MB (LRU buffers drop, a playing sound keeps its buffer); set 512 MB → longer files preload; the `Using X of Y MB` detail and the Cache line follow; the value survives a restart.
 - [ ] Add a file longer than the per-sound bound (over ~87 s at the default 32 MB budget) with a hotkey → plays streamed; log says why it isn't preloaded; chip consistent.
 - [ ] Add a file whose header gives no duration (a VBR MP3 with no Xing header is the usual case) with a hotkey → it is decoded and preloaded if it fits, not refused to disk; chip consistent.
@@ -197,7 +235,7 @@ landed, so §8 expects no dialog.
 
 ## 15. Modals & keyboard matrix
 
-- [x] All modals (capture, rename, delete library, set gain, import confirm, reset confirm, activity log): transparent backdrop (board visible, input blocked, **no dim**), red-hover X, backdrop click cancels, Esc cancels.
+- [x] All modals (capture, rename, bin editor, delete library, set gain, import confirm, reset confirm, activity log): transparent backdrop (board visible, input blocked, **no dim**), red-hover X, backdrop click cancels, Esc cancels.
 - [x] Esc ladder: open a menu → Esc closes it; then Settings → Esc leaves; then search → Esc clears; then (with a selection) Esc clears the selection; then (with audio) Esc stops playback.
 - [x] Activity log: shows load/device/save/hotkey events; capped at 200 entries; **identical consecutive messages collapse** into one refreshed entry; timestamps look right.
 - [x] Shortcuts table from README works as documented (Ctrl+O/F/L/,/Z/Q, Delete, Space, F2, Esc; `Ctrl+Tab`/`Ctrl+Shift+Tab` only with the opt-in on).

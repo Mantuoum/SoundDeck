@@ -13,6 +13,24 @@ live in `config/` next to the executable.
 ## Features
 
 - Drag and drop audio files (WAV, MP3, OGG, FLAC, M4A/AAC, AIFF) or add them with the file dialog.
+- **Bins**: every card is a bin — a name, an optional hotkey, and one or more files.
+  Pressing it plays one of its files, chosen at random but never the same one twice in
+  a row while there is a choice (each file plays once per round). A one-file bin behaves
+  exactly like a normal sound card.
+  - Make a bin from files you already have: select two or more cards and press `Ctrl+G`
+    (or right-click → **Group into bin…**). The new card takes the first card's name,
+    position and hotkey, then the rename dialog opens.
+  - Make a bin from new files: `Ctrl+Shift+O` (or **Load sounds** → right-click → **Add
+    sounds as one bin…**). It is named after the folder the files share, or `New bin`.
+  - Fill an existing bin: drop files or a folder straight onto its card, or use
+    **Add sounds…** in the bin editor.
+  - Drag onto a card to **merge** bins into it; hold `Alt` (or drop in a gap) to
+    **reorder** instead. A block dropped on a card merges every selected bin.
+  - **Edit bin…** (or click the RAM chip) opens one row per file: volume, gain, preload,
+    **Locate**, remove, and click a file name to hear just that one.
+  - Removing a file takes it off the board; removing the last one deletes the bin.
+    Merges, groups and removals are one `Ctrl+Z` step.
+
 - **Libraries/tabs** in the title bar, after the app name. Add with `+`, rename
   or delete from a tab's context menu. Sounds can be moved between libraries from
   a sound's context menu, and the active library is remembered.
@@ -21,10 +39,10 @@ live in `config/` next to the executable.
   deleted straight away, with no question to answer. Audio files are never touched, and
   the last remaining library cannot be deleted.
 - **Only the active library is live**: its hotkeys are bound and only its
-  hotkey sounds are preloaded. Switching tabs stops playback and swaps the whole
+  hotkey bins are preloaded. Switching tabs stops playback and swaps the whole
   hotkey set. Hotkeys in background tabs never fire.
-- **Single active sound**: triggering a sound fades out whatever is playing
-  (including the same sound) and starts the new one.
+- **Single active sound**: triggering a bin fades out whatever is playing
+  (including the same file) and starts the new pick.
 - **Looping track** (opt-in): enable it in Settings → Playback → Looping to show a loop
   player in the sidebar above the pinned meter. One file, streamed from disk, repeating forever, with
   its own volume independent of Monitor/Cable. The loop can be routed to Monitor,
@@ -35,15 +53,16 @@ live in `config/` next to the executable.
   the focused app, so `Shift+T` also types `T` while playing the assigned sound. Win
   chords bind from the capture dialog like any other chord (`Win+X` included) — Windows
   still acts on them, which is the point of pass-through.
-- **System chords are refused**: `Ctrl+C/V/X/A/Z/Y`, `Ctrl+O/F/L/,,/Q`, `Delete`, `Space`,
-  `F2` and `Alt+F4` come back as `Ctrl+C is a system shortcut and can't be used` and
-  nothing is saved. A blocked chord hand-edited into `libraries.json` is dropped at
-  startup with a warning — the sound stays, it just has no hotkey. `Esc` and `Ctrl+Tab`
-  are not in that set: `Esc` cannot be captured (it cancels the dialog), and `Ctrl+Tab`
-  can be bound even when tab cycling is on — both actions then fire.
+- **System chords are refused**: `Ctrl+C/V/X/A/Z/Y`, `Ctrl+O`, `Ctrl+Shift+O`, `Ctrl+F`,
+  `Ctrl+G`, `Ctrl+L/,,/Q`, `Delete`, `Space`, `F2` and `Alt+F4` come back as
+  `Ctrl+C is a system shortcut and can't be used` and nothing is saved. A blocked chord
+  hand-edited into `libraries.json` is dropped at startup with a warning — the bin stays,
+  it just has no hotkey. `Esc` and `Ctrl+Tab` are not in that set: `Esc` cannot be
+  captured (it cancels the dialog), and `Ctrl+Tab` can be bound even when tab cycling is
+  on — both actions then fire.
 - **One owner per combination**: the hotkey picker refuses a chord that is already used
-  by another sound or by `Stop all`, and names the owner. If a duplicate appears another
-  way (a hand-edited config), `Stop all` keeps the chord first and, among sounds, the one
+  by another bin or by `Stop all`, and names the owner. If a duplicate appears another
+  way (a hand-edited config), `Stop all` keeps the chord first and, among bins, the one
   higher in the tab keeps it; the loser loses its hotkey with a warning in the log — it
   still plays on click, it just has no hotkey and no RAM preload any more.
 - **Stop-all hotkey** (off by default): enable it in Settings → Playback → Hotkeys and
@@ -80,22 +99,25 @@ live in `config/` next to the executable.
 - **Master gain** in dB (`0` to `+12 dB`, default `0 dB`) applied to both
   outputs. Right-click the slider to reset it to `0.0 dB`. It can be hidden from the
   sidebar in Settings → Window.
-- **Per-sound trim** — right-click a sound → **Set gain…**: a slider and a numeric field
-  from `-12` to `+12 dB` in 0.5 dB steps, applied when you press OK (Cancel, `Esc`, the X
-  or a click outside changes nothing). It multiplies the sound's own volume, so a loud
-  file can sit under everything else without touching its file or the output volumes.
-  Changing it while the sound plays is heard as soon as you press OK; a boost past full
-  scale is clipped, not refused.
+- **Per-file trim** — right-click a one-file card (or use the bin editor row) → **Set
+  gain…**: a slider and a numeric field from `-12` to `+12 dB` in 0.5 dB steps, applied
+  when you press OK (Cancel, `Esc`, the X or a click outside changes nothing). It
+  multiplies that file's own volume, so a loud file can sit under everything else without
+  touching its file or the output volumes. Changing it while the file plays is heard as
+  soon as you press OK; a boost past full scale is clipped, not refused.
 - **Peak meter** in the sidebar with a `-60` to `0 dBFS` scale, one full-width
   bar per output, zone colours, and a peak-hold marker.
-- Only sounds with a hotkey can be kept in RAM.
+- Only files inside a bin with a hotkey can be kept in RAM, and only the **next pick** is:
+  the bin rolls its next file after each press and preloads that one, releasing the
+  previous. A one-file bin stays loaded, so a normal sound card never re-decodes.
   - The global `Load hotkey sounds into RAM` switch in Settings → Playback → Memory sets
-    the default and applies it to every eligible sound in the active library. It shows
-    **partly on** when the per-sound chips disagree, and stays usable on an empty board
-    (it then edits the default for the next hotkey sound).
+    the default and applies it to every eligible file in the active library. It shows
+    **partly on** when the per-file flags disagree, and stays usable on an empty board
+    (it then edits the default for the next hotkey bin).
   - `RAM budget` slider there sets the total the cache may use (16–512 MB, default 32).
-  - Per-sound `RAM` / `DISK` chip overrides that sound until the next global toggle.
-  - Toolbar pill mirrors the state: `RAM`, `DISK`, or `MIXED`; click it to toggle.
+  - The card's chip reads `RAM`, `ARMING` or `DISK` for the next pick; click it to open the
+    bin editor, where each file has its own preload toggle.
+  - Toolbar pill mirrors the active library: `RAM`, `DISK`, or `MIXED`.
   - Disk mode streams the file on each trigger and keeps nothing in RAM afterwards.
 - Themes are editable JSON files in `config/themes/` — one `<id>.json` per theme with
   `name`, an optional `light` flag, then one key per colour as `"#RRGGBB"`. Graphite is
@@ -108,14 +130,16 @@ live in `config/` next to the executable.
   palette. The dropdown shows each theme's `name` and nothing else, so two files sharing
   a name read the same there: change the `name` field to tell them apart. A 0.5.0
   `<id>.md` theme is converted once on load and kept beside the JSON as `<id>.md.migrated`.
-- Grid and list layouts, search (scoped to the active library), drag to reorder,
-  rename, remove with undo.
-- **Multi-select**: Ctrl+click picks several sounds, Shift+click takes a range, and
+- Grid and list layouts, search (bin names and file names, scoped to the active library),
+  rename, remove with undo, and drag to reorder.
+- **Multi-select**: Ctrl+click picks several bins, Shift+click takes a range, and
   dragging on empty board space selects everything the box touches. **Delete** removes
-  the whole selection as one undoable step; right-click a selected card to **Move N
-  sounds to** another library. Dragging a selected card carries the whole selection.
-- Missing file detection: the card is marked, triggering it logs an error and does
-  nothing else, and **right-click → Locate** relinks the sound.
+  the whole selection as one undoable step; right-click a selected card to **Move N bins
+  to** another library or **Group N bins…**. Dragging a selected card carries the whole
+  selection.
+- Missing files: a card shows how many of its files are missing and the tooltip names
+  them; triggering a bin with no playable file logs an error and does nothing else.
+  **Locate** in the bin editor (or a one-file card's context menu) relinks it.
 - System tray. **Double-click the tray icon to show or hide SoundDeck**; right-click
   for Show/Hide, Stop all, Quit. Minimizing follows Settings → Window (taskbar by
   default; enable **Minimize to tray** to hide instead). **Close quits the app.**
@@ -153,19 +177,20 @@ like any missing theme.
 
 **General → Export** writes everything SoundDeck remembers to one JSON file you
 choose: settings (devices, volumes, theme, layout, loop, hotkeys) and the libraries with
-their sounds, volumes and hotkeys. Use it as a backup, or to move the setup to another PC.
+their bins, files, volumes and hotkeys. Use it as a backup, or to move the setup to
+another PC.
 
-- Audio files are never copied into the bundle; sounds keep their paths. Paths inside the
+- Audio files are never copied into the bundle; files keep their paths. Paths inside the
   SoundDeck folder are stored relative, so a copied folder that keeps the same layout
   keeps working.
 - **Import** validates the file, then asks before doing anything: "Replace current board?
-  N sounds across M libraries will be replaced." **Replace** swaps the settings and the
-  whole board in one go and saves; **Cancel**, `Esc` or a click outside leaves everything
-  exactly as it was.
+  N bins (M sounds) across L libraries will be replaced." **Replace** swaps the settings
+  and the whole board in one go and saves; **Cancel**, `Esc` or a click outside leaves
+  everything exactly as it was.
 - A file that is not a SoundDeck bundle, is damaged, or was written by a newer SoundDeck
   is refused with a message in the status bar — nothing is imported.
-- Importing never deletes or copies audio files. Sounds whose file is not on this PC show
-  as missing and can be relinked with right-click → **Locate**.
+- Importing never deletes or copies audio files. Files that are not on this PC show as
+  missing and can be relinked from their bin's editor.
 
 Monitor/Cable devices, volumes, the link switch and master gain stay in the board
 sidebar where you need them while performing. Each device dropdown ends with
@@ -176,16 +201,18 @@ dropdown first. There is no Save button; changes apply immediately.
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+O` | Add sounds |
+| `Ctrl+O` | Add sounds (one card per file) |
+| `Ctrl+Shift+O` | Add the chosen files as one bin |
 | `Ctrl+F` | Focus search |
+| `Ctrl+G` | Group the selected bins into one bin (two or more selected) |
 | `Ctrl+L` | Toggle grid/list |
 | `Ctrl+,` | Settings |
-| `Ctrl+Z` | Undo removal |
+| `Ctrl+Z` | Undo the last delete, member removal, merge or group |
 | `Ctrl+Q` | Quit |
-| `Esc` | Close popup / return from Settings / clear search / clear selection / stop playback |
-| `Delete` | Remove the selected sounds (one undoable batch) |
-| `Space` | Play the focused sound |
-| `F2` | Rename the selected sound (one selection only) |
+| `Esc` | Close popup / return from Settings / close the bin editor / clear search / clear selection / stop playback |
+| `Delete` | Remove the selected bins (one undoable batch) |
+| `Space` | Play the focused bin |
+| `F2` | Rename the selected bin (one selection only) |
 | `Ctrl+Tab` | Next library — only when **Cycle tabs with Ctrl+Tab** is on (Settings → Window, off by default) |
 | `Ctrl+Shift+Tab` | Previous library — same switch, both wrap around |
 
@@ -213,16 +240,19 @@ dropdown first. There is no Save button; changes apply immediately.
 SoundDeck.exe
 config/
   settings.json     board, devices, volumes, theme, layout, active tab, loop file
-  libraries.json    tabs and the sounds registered in each tab
+  libraries.json    tabs, their bins, and the files inside each bin
   themes/           one JSON palette per theme
 ```
 
-Sounds keep their original paths; audio files are never copied. The looping
-track is stored as `loop_enabled`, `loop_path`, `loop_volume`, `loop_on_monitor` and
-`loop_on_cable` in `settings.json`, following the same reference-only rule. A legacy `sounddeck.json` is imported once on first
-launch and renamed to `sounddeck.v1.json.bak`. Each JSON file is written
-atomically and keeps one rolling `.bak`; interrupted writes are recovered on the
-next start.
+Files keep their original paths; audio files are never copied. A card is a bin: the
+JSON stores each bin's name and hotkey and nests its files, each with its own volume,
+trim and preload flag. A 0.6.0 `libraries.json` is upgraded on first launch (each old
+sound becomes a one-file bin) and the old file is kept as `libraries.json.bak`. The
+looping track is stored as `loop_enabled`, `loop_path`, `loop_volume`, `loop_on_monitor`
+and `loop_on_cable` in `settings.json`, following the same reference-only rule. A legacy
+`sounddeck.json` is imported once on first launch and renamed to
+`sounddeck.v1.json.bak`. Each JSON file is written atomically and keeps one rolling
+`.bak`; interrupted writes are recovered on the next start.
 
 **General → Export** writes both files into one
 `sounddeck-config.json` bundle (and **Import** restores it); the bundle stores the same

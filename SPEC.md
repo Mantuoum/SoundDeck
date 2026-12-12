@@ -91,37 +91,49 @@ specification:**
 
 | ID | Requirement |
 | --- | --- |
-| FR-5.2.1 | A fresh config MUST contain one library named `Main` (id 1) and no sounds. |
+| FR-5.2.1 | A fresh config MUST contain one library named `Main` (id 1) and no bins. |
 | FR-5.2.2 | Libraries MUST be addable, renamable and deletable; the last remaining library MUST NOT be deletable. |
-| FR-5.2.3 | Deleting a library MUST ask, in a confirmation dialog, whether to move its sounds to a remaining library the user chooses or to remove the sounds from the board; cancelling MUST leave the library untouched. Removing sounds MUST NOT touch their files (FR-5.3.14). The dialog MUST NOT be shown when the library holds no sounds — there is nothing to move or remove, so it is deleted straight away and the log line names it as `Deleted "<name>"` with no count. |
+| FR-5.2.3 | Deleting a library MUST ask, in a confirmation dialog, whether to move its bins to a remaining library the user chooses or to remove the bins from the board; cancelling MUST leave the library untouched. Removing bins MUST NOT touch their files (FR-5.3.14). The dialog MUST NOT be shown when the library holds no bins — there is nothing to move or remove, so it is deleted straight away and the log line names it as `Deleted "<name>"` with no count. |
 | FR-5.2.4 | Exactly one library is active at a time; the active tab is persisted. |
-| FR-5.2.5 | The active library selects which sounds are shown and which hotkeys are registered. |
-| FR-5.2.6 | Sounds MAY be dragged between libraries and reordered inside one. |
+| FR-5.2.5 | The active library selects which bins are shown and which hotkeys are registered. |
+| FR-5.2.6 | Bins MAY be dragged between libraries and reordered inside one. |
+| FR-5.2.7 | A library's board is an ordered list of bins. Selection, dragging, the RAM pill and undo address bins; levels, trims and preload flags live on the files inside them (FR-5.3.4). |
 
-### 5.3 Sounds
+### 5.3 Bins and sounds
+
+A **bin** is the triggerable unit: one card, one name, one optional hotkey, and one or
+more **members** (audio files). A press plays one member. A one-file bin behaves exactly
+like the old single-sound card.
 
 | ID | Requirement |
 | --- | --- |
-| FR-5.3.1 | Sounds MUST be addable from a file dialog and by dropping files or folders onto the board. |
+| FR-5.3.1 | Sounds MUST be addable from a file dialog and by dropping files or folders onto the board. Each added file becomes its own one-file bin. `Ctrl+Shift+O` (or **Add sounds as one bin…**) MUST make one bin from any number of chosen files. |
 | FR-5.3.2 | Supported extensions: `wav, mp3, ogg, flac, m4a, aac, aif, aiff`. |
-| FR-5.3.3 | Duplicates MUST be rejected by canonical path, including the same file reached through a different case or path form. |
-| FR-5.3.4 | A sound MUST have: id, display name (defaults to the file stem), path, volume in `0..=1`, trim in dB (FR-5.3.17), optional hotkey, optional RAM preload. |
-| FR-5.3.5 | RAM preload MUST only be meaningful for sounds with a hotkey; assigning no hotkey clears it. |
-| FR-5.3.6 | A sound whose file is missing MUST be marked in the UI; triggering it MUST report the failure in the status log and MUST NOT open a dialog on its own. Relinking MUST be offered from the sound's context menu (Locate). |
-| FR-5.3.7 | Removing sounds MUST be undoable once: `Ctrl+Z` restores the whole last removal batch at each sound's original index. |
-| FR-5.3.8 | Search MUST filter the active library by display name and by file name, case-insensitively. |
+| FR-5.3.3 | Duplicates MUST be rejected by canonical path board-wide, including the same file reached through a different case or path form; the same file MUST NOT sit in two bins. |
+| FR-5.3.4 | A **bin** MUST have: id, display name, library, optional hotkey, and an ordered list of one or more members. A **member** MUST have: id, path, volume in `0..=1`, trim in dB (FR-5.3.17), and an optional RAM preload flag. |
+| FR-5.3.5 | RAM preload is per member and MUST only be meaningful inside a bin with a hotkey; clearing the bin's hotkey clears every member's flag. |
+| FR-5.3.6 | A member whose file is missing MUST be marked in the UI (the card's missing count and tooltip, the editor row). Triggering a bin whose every member is missing MUST log `"<bin>" has no available sounds` once and play nothing; relinking is offered per member (the editor, and the one-file bin's context menu) and MUST NOT open a dialog on its own. |
+| FR-5.3.7 | Removing bins or members MUST be undoable once: `Ctrl+Z` restores the last bin delete, member removal, merge or group at its original position. Adding, removing, merging, grouping, moving, importing or deleting a library replaces the slot; volume, trim, rename, hotkey and preload changes do not. |
+| FR-5.3.8 | Search MUST filter the active library by bin name **and** by every member's file name, case-insensitively, and show a matching bin once. |
 | FR-5.3.9 | Board layout MUST support grid and list; the choice is persisted. |
-| FR-5.3.10 | The 20-minute limit applies to **preloading** only: a sound longer than 20 minutes cannot be kept in RAM and streams from disk instead. It MUST NOT be rejected from the board for its length alone. |
-| FR-5.3.11 | Decoded audio retained in memory MUST stay within the RAM budget and 16 sounds. The budget is a setting (`ram_budget_mb`, default 32 MB, range 16–512 MB). A single sound may use the whole budget, but never more than 128 MB, so one trigger cannot spike the process. Lowering the budget trims the cache at once, but MUST NOT evict a sound that is currently sounding: the cache may sit over budget until the next admission. Admission MUST be decided on the **decoded** byte count: the container estimate is only a fast reject for a clearly oversized file (5 % tolerance), and a sound whose container reports no duration MUST be decoded and weighed rather than refused. A refusal the cache cannot pay for MUST evict nothing, MUST skip that sound while the rest of the preload batch continues, and MUST be logged once per verdict — re-asserting the same retention (the tab-switch sync) MUST NOT decode or log it again, and the verdict MUST survive leaving and re-entering the sound's library. |
-| FR-5.3.12 | A sound that is not resident MUST stream from disk through a bounded channel. It MUST NOT be fully decoded into memory in order to be played once. |
+| FR-5.3.10 | The 20-minute limit applies to **preloading** only: a member longer than 20 minutes cannot be kept in RAM and streams from disk instead. It MUST NOT be rejected from the board for its length alone. |
+| FR-5.3.11 | Preload is a lookahead, not a cache of the whole bin. Only the next pick (the bag front) of an eligible bin is kept resident; a member is eligible when its bin has a hotkey, is in the active library, and the member's flag is on. A one-file bin stays resident across presses. Resident audio MUST stay within the RAM budget and 16 residents; a single sound may use the whole budget but never more than 128 MB, so one trigger cannot spike the process. Lowering the budget trims the cache at once, but MUST NOT evict a sound that is currently sounding. Admission MUST be decided on the **decoded** byte count: the container estimate is only a fast reject for a clearly oversized file (5 % tolerance), and a member whose container reports no duration MUST be decoded and weighed rather than refused. A refusal the cache cannot pay for MUST evict nothing, MUST skip that member while the rest of the batch continues, and MUST be logged once per verdict — re-arming the same member (the tab-switch or membership sync) MUST NOT decode or log it again, and the verdict MUST survive leaving and re-entering the library. |
+| FR-5.3.12 | A member that is not resident MUST stream from disk through a bounded channel. It MUST NOT be fully decoded into memory in order to be played once. |
 | FR-5.3.13 | The stream channel MUST default to 8 chunks of 1024 frames (~170 ms) and MUST be raised to 16 only if the `--stats` underrun counter or a listening test shows cracks. |
-| FR-5.3.14 | SoundDeck MUST NOT create, rename, move or delete audio files. Renaming a card or removing a sound changes the board only. |
-| FR-5.3.15 | Every configured file MUST be held open for reading with delete sharing denied, so Windows refuses rename and delete until the sound leaves the board or the app exits. Reads and writes by other processes stay allowed. |
-| FR-5.3.16 | If the volume disappears, a resident sound MUST play from memory; a non-resident sound MUST be reported as missing, with no panic and no loss of the other sounds. |
-| FR-5.3.17 | A sound MUST have a trim in dB, `-12..=+12` (default `0`), applied as a linear multiplier on top of its stored volume. The trim MUST apply when the sound starts and to a voice that is already sounding when it changes; a boost that would exceed full scale is clipped by the mix, never rejected. `engine::clamp_gain_db` is the only range clamp (used by `effective_gain`, storage normalisation and the dialog); a value stored under the old `-24` floor loads clamped at `-12`. |
-| FR-5.3.18 | The trim MUST be set from the sound's context menu (**Set gain…**, between Stop and Rename), which opens a dialog with a slider and an editable numeric field over `-12..=+12 dB` in 0.5 dB steps, plus OK and Cancel. Nothing is applied before OK: Cancel, `Esc`, the close button and a backdrop click MUST leave the trim untouched. Non-numeric input MUST be ignored (the pending value stands) and an out-of-range number MUST clamp. The sign MUST always be shown (`+3.0 dB`, `0.0 dB`). The menu row carries the label only; the dialog is the only place the value is shown. |
+| FR-5.3.14 | SoundDeck MUST NOT create, rename, move or delete audio files. Renaming a bin, merging, grouping or removing a member changes the board only. |
+| FR-5.3.15 | Every configured member file MUST be held open for reading with delete sharing denied, so Windows refuses rename and delete until it leaves the board or the app exits. Reads and writes by other processes stay allowed. |
+| FR-5.3.16 | If the volume disappears, a resident member MUST play from memory; a non-resident member MUST be reported as missing, with no panic and no loss of the other members. |
+| FR-5.3.17 | A member MUST have a trim in dB, `-12..=+12` (default `0`), applied as a linear multiplier on top of its stored volume. The trim MUST apply when the member starts and to a voice that is already sounding when it changes; a boost that would exceed full scale is clipped by the mix, never rejected. `engine::clamp_gain_db` is the only range clamp (used by `effective_gain`, storage normalisation and the dialog); a value stored under the old `-24` floor loads clamped at `-12`. |
+| FR-5.3.18 | The trim MUST be set from the one-file bin's context menu or the bin editor row (**Set gain…**), which opens a dialog with a slider and an editable numeric field over `-12..=+12 dB` in 0.5 dB steps, plus OK and Cancel. Nothing is applied before OK: Cancel, `Esc`, the close button and a backdrop click MUST leave the trim untouched. Non-numeric input MUST be ignored (the pending value stands) and an out-of-range number MUST clamp. The sign MUST always be shown (`+3.0 dB`, `0.0 dB`). |
 | FR-5.3.19 | **Show in Explorer** MUST select the file through the shell namespace (`SHParseDisplayName` + `SHOpenFolderAndSelectItems`), not an `explorer.exe /select,` command line, so spaces, commas, unicode and long paths all land on the file. It MUST run off the UI thread and report failures in the activity log; when the file is gone it MUST open the containing folder. |
-| FR-5.3.20 | The board MUST support multi-selection. A plain click still plays the sound and collapses the selection to it. Ctrl+click toggles one sound. Shift+click selects the visible range from the anchor. A drag that starts on empty board space selects every card it touches. Delete and **Move to** act on the whole selection, and dragging a selected card drags the whole block. A right-click outside the selection picks that card first. Selection is cleared on tab switch, on import, and when a filter hides a selected sound; it is not persisted. |
+| FR-5.3.20 | The board MUST support multi-selection of bins. A plain click plays the bin and collapses the selection to it. Ctrl+click toggles one. Shift+click selects the visible range from the anchor. A drag that starts on empty board space selects every card it touches. Delete, **Move to** and **Group into bin** act on the whole selection, and dragging a selected card drags the whole block. A right-click outside the selection picks that card first. Selection is cleared on tab switch, on import, and when a filter hides a selected bin; it is not persisted. |
+| FR-5.3.21 | **Pick rule.** Each bin holds a shuffled bag of its present members. A trigger pops the front and plays it; when the bag empties it is reshuffled for the next cycle with the just-played member kept out of the first slot. A bin therefore plays every member once per cycle, never the same member twice in a row across a cycle boundary unless it has only one present member, and a one-member bin always plays it. Missing members are skipped. Editing membership clears the bag but keeps the last play out of the first slot; a restart or import resets the bag. A press while the front is still decoding waits for that decode and never re-rolls. |
+| FR-5.3.22 | **Merge.** Dropping bins on a card appends their members in tab order (duplicate files skipped), keeps the target's name and hotkey, and gives a target with no hotkey the first source chord in tab order; the other source chords are freed and the source bins leave the board. A block dropped on a card merges every selected bin. One undo restores the sources at their old positions, removes the members they contributed, and gives back a borrowed chord. |
+| FR-5.3.23 | **Group.** `Ctrl+G` (or the context menu's **Group into bin…**) with two or more bins selected creates one new bin at the first selected position, with the first selected bin's name and hotkey, the others' members appended in tab order, and the rename dialog prefilled. The other source chords are freed. One undo restores the sources and removes the grouped bin. |
+| FR-5.3.24 | **Drag and drop.** Dropping on a card body merges; holding `Alt` over a card inserts before or after it by which half the pointer is in; a gap, margin or empty board area inserts at the nearest card boundary; a library tab moves the bins there. Dropping a block on one of its own cards is a no-op. Dropping files or a folder on a card appends them to that bin; dropping them elsewhere creates one-file bins. The target card tints and shows `+N` for a merge; an insertion shows a line. |
+| FR-5.3.25 | **Bin editor.** A modal MUST list one row per member with: file name (tooltip = full path; clicking auditions that member without touching the bag), volume bar, gain value opening FR-5.3.18, per-member preload toggle, an armed marker for the next pick, **Locate** when missing, and a remove button. **Add sounds…** appends files (duplicates skipped) and **Done** closes. The list scrolls within the content area. |
+| FR-5.3.26 | Removing a member takes it off the board entirely (the file is untouched); removing the last member deletes the bin and frees its hotkey. Both are one undo step. |
+| FR-5.3.27 | The card MUST show the bin name and its hotkey; a multi-file bin shows `N sounds` where the level bar sits and a one-file bin keeps the level bar. The RAM chip reads `RAM`, `ARMING` or `DISK` for the next pick and opens the bin editor; a missing member adds `N missing` to the count and the tooltip. While a pick sounds (and for ~2 s after) a multi-file card shows `now: <file>`, and the progress line and Stop address the member that is playing. |
 
 ### 5.4 Playback
 
@@ -172,13 +184,13 @@ specification:**
 | FR-5.7.2 | A hotkey MUST NOT swallow the keystroke: the focused application still receives it. |
 | FR-5.7.3 | Key auto-repeat MUST trigger at most once per physical press. |
 | FR-5.7.4 | Hotkeys MUST be assignable through a capture dialog that reads the keyboard directly, with `Esc` to cancel. A chord the shell consumes before the window sees it (`Win+…`) MUST still bind: the dialog derives it from the physical keyboard with the same key tables the hook matches with. |
-| FR-5.7.5 | The capture dialog MUST refuse to bind a combination already used by another sound in the active library or by the stop-all hotkey, naming the current owner. A conflict introduced outside the dialog MUST resolve the same way every time — the stop-all hotkey outranks sounds and the first sound in tab order outranks later ones — with the losing sound's hotkey cleared exactly as if it had no hotkey (FR-5.3.5) and a log entry naming the sound. |
-| FR-5.7.6 | Hotkeys MUST be clearable without removing the sound. |
-| FR-5.7.7 | Only the active library's hotkeys are registered; switching tabs rebinds them. |
+| FR-5.7.5 | The capture dialog MUST refuse to bind a combination already used by another bin in the active library or by the stop-all hotkey, naming the current owner. A conflict introduced outside the dialog MUST resolve the same way every time — the stop-all hotkey outranks bins and the first bin in tab order outranks later ones — with the losing bin's hotkey cleared exactly as if it had none (FR-5.3.5) and a log entry naming the bin. |
+| FR-5.7.6 | Hotkeys MUST be clearable without removing the bin. |
+| FR-5.7.7 | Only the active library's bins are bound; switching tabs rebinds them and re-arms their next picks. |
 | FR-5.7.8 | Hotkeys are best-effort: elevated foreground windows and some anti-cheat/AV tools can block a low-level hook. This MUST be documented, not hidden. |
 | FR-5.7.9 | An optional global stop-all hotkey MUST be off by default, be set from Settings → Playback → Hotkeys through the shared capture dialog (blocked chords and conflicts apply as FR-5.7.5/5.7.11), pass the key through, and work while hidden. The sidebar MUST show a **Stop all** button while the feature is enabled; it MUST NOT set the key. |
 | FR-5.7.10 | Bare keys without a modifier are allowed; pass-through means the keystroke still reaches the focused application. |
-| FR-5.7.11 | A blocklist of chords MUST never be bindable: the Windows editing set (`Ctrl+C/V/X/A/Z/Y`), the board's own shortcuts (`Ctrl+O/F/L/,,/Q`, `Delete`, `Space`, `F2`) and `Alt+F4`. The capture dialog MUST refuse one with exactly `<chord> is a system shortcut and can't be used` and save nothing. A blocked chord that reaches the config by hand MUST be unbound at load (sound or stop-all) with the sound kept and a warning logged. The list is exact: `Esc` cannot be captured (it cancels the dialog) but is not blocked, and `Ctrl+Tab`/`Ctrl+Shift+Tab` stay bindable even when tab cycling is on — both actions then fire. |
+| FR-5.7.11 | A blocklist of chords MUST never be bindable: the Windows editing set (`Ctrl+C/V/X/A/Z/Y`), the board's own shortcuts (`Ctrl+O`, `Ctrl+Shift+O`, `Ctrl+F`, `Ctrl+G`, `Ctrl+L/,,/Q`, `Delete`, `Space`, `F2`) and `Alt+F4`. The capture dialog MUST refuse one with exactly `<chord> is a system shortcut and can't be used` and save nothing. A blocked chord that reaches the config by hand MUST be unbound at load (bin or stop-all) with the bin kept and a warning logged. The list is exact: `Esc` cannot be captured (it cancels the dialog) but is not blocked, and `Ctrl+Tab`/`Ctrl+Shift+Tab` stay bindable even when tab cycling is on — both actions then fire. |
 | FR-5.7.12 | Injected keystrokes (`SendInput`, macro software, a Stream Deck, some game overlays) MUST be treated like physical ones: the hook does not filter on `LLKHF_INJECTED`, so a macro that presses a bound chord triggers the sound. This is deliberate — macro pads are a primary use case. |
 
 ### 5.8 Window and tray
@@ -233,13 +245,14 @@ specification:**
 
 | ID | Requirement |
 | --- | --- |
-| FR-5.11.1 | `config/settings.json` and `config/libraries.json` are versioned JSON (`version: 2`). |
+| FR-5.11.1 | `config/settings.json` and `config/libraries.json` are versioned JSON (`version: 2` and `version: 3`). |
 | FR-5.11.2 | Both files are written atomically with one `.bak` each. |
 | FR-5.11.3 | An unreadable file MUST be recovered from the interrupted save's `.tmp`, then from the `.bak`, and only then replaced by defaults; each step MUST say in the log what it recovered from. The unreadable file itself MUST be preserved as `.corrupt` (numbered when that name is taken, so an earlier snapshot is never clobbered). |
 | FR-5.11.4 | Unknown fields MUST be ignored on read; missing fields MUST take defaults. |
-| FR-5.11.5 | All values MUST be normalised on load (volumes to `0..=1`, gain to `0..=12`, per-sound trims to the FR-5.3.17 range). |
+| FR-5.11.5 | All values MUST be normalised on load (volumes to `0..=1`, gain to `0..=12`, per-member trims to the FR-5.3.17 range, blank paths and empty bins dropped, duplicate paths removed board-wide). |
 | FR-5.11.6 | The legacy `sounddeck.json` MUST be imported once, only while neither `settings.json` nor `libraries.json` exists (a half-written board is never overwritten by it), and kept as `sounddeck.v1.json.bak`. |
 | FR-5.11.7 | Serialization failures MUST be reported, never written as an empty file. |
+| FR-5.11.8 | A v2 (0.6.0) libraries file MUST be upgraded on load: every sound becomes a one-file bin with the same id, name and hotkey, and its file keeps id, path, volume, trim and RAM flag. The version is read **before** the shape is deserialised, so a v2 file cannot parse as an empty v3 board. The next save writes v3 and the old file is kept as `.bak`. |
 
 ### 5.12 Diagnostics
 
@@ -266,7 +279,7 @@ specification:**
 | `monitor_volume` / `cable_volume` | f32 | 1.0 | `0..=1` |
 | `master_gain_db` | f32 | 0.0 | `0..=12` |
 | `link_volumes` | bool | true | Sliders move together |
-| `preload_hotkey_sounds` | bool | true | Default for sounds whose `ram` is `null`; the Memory switch also applies it to every eligible sound (FR-5.9.3) |
+| `preload_hotkey_sounds` | bool | true | Default for members whose `ram` is `null`; the Memory switch also applies it to every eligible member of the active library (FR-5.9.3) |
 | `ram_budget_mb` | u32 | 32 | RAM budget in MB for decoded audio, clamped `16..=512` (FR-5.3.11) |
 | `loop_enabled` | bool | false | Shows the loop card |
 | `loop_path` | string? | null | Same path rules as sounds |
@@ -284,20 +297,32 @@ specification:**
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "libraries": [
     {
       "id": 1,
       "name": "Main",
-      "sounds": [
+      "bins": [
         {
-          "id": 1,
-          "name": "Airhorn",
-          "path": "sounds/airhorn.wav",
+          "id": 4,
+          "name": "Laughs",
           "hotkey": "Shift+T",
-          "volume": 0.8,
-          "gain_db": -3.0,
-          "ram": true
+          "sounds": [
+            {
+              "id": 4,
+              "path": "sounds/laugh-01.wav",
+              "volume": 0.8,
+              "gain_db": -3.0,
+              "ram": true
+            },
+            {
+              "id": 9,
+              "path": "sounds/laugh-02.wav",
+              "volume": 1.0,
+              "gain_db": 0.0,
+              "ram": null
+            }
+          ]
         }
       ]
     }
@@ -305,11 +330,15 @@ specification:**
 }
 ```
 
-`ram: null` means "inherit `preload_hotkey_sounds`". `gain_db` is a trim in
-`-12..=+12` dB applied on top of `volume` (FR-5.3.17), set from the **Set gain…**
-dialog (FR-5.3.18); a value written under the old `-24` floor loads clamped at `-12`,
-and a file that predates the field is unity. Paths inside the app folder are stored
-relative; anything outside is absolute.
+A **bin** owns `id`, `name` and `hotkey`; its `sounds` array holds the members, each
+with its own `id`, `path`, `volume`, `gain_db` and `ram`. `ram: null` means "inherit
+`preload_hotkey_sounds`", and the flag is written as `null` while the bin has no hotkey
+(FR-5.3.5). `gain_db` is a trim in `-12..=+12` dB applied on top of `volume`
+(FR-5.3.17); a value written under the old `-24` floor loads clamped at `-12`, and a
+file that predates the field is unity. Bin ids and member ids are globally unique in
+their own spaces; a bin and its one member may share a number. Paths inside the app
+folder are stored relative; anything outside is absolute. A v2 (0.6.0) file upgrades on
+load (FR-5.11.8).
 
 ### 6.3 `config/themes/<id>.json`
 
@@ -328,19 +357,21 @@ relative; anything outside is absolute.
 ```json
 {
   "app": "sounddeck",
-  "bundle": 1,
+  "bundle": 2,
   "settings": { "...": "the 6.1 shape" },
-  "libraries": { "version": 2, "libraries": [ "...": "the 6.2 shape" ] }
+  "libraries": { "version": 3, "libraries": [ "...": "the 6.2 shape" ] }
 }
 ```
 
 - The two members are the config files' own shapes: an import normalises them exactly
   like a load (`normalize()`, ids, `active_library`), so a bundle is never trusted more
   than a hand-edited file.
-- `app` MUST be `sounddeck` and `bundle` MUST be 1..=current; a higher number is refused
-  as "from a newer version".
+- `app` MUST be `sounddeck` and `bundle` MUST be 1..=2; a higher number is refused as
+  "from a newer version". A v1 bundle carries a v2 `libraries` payload and is upgraded
+  with the same rule as the config file (FR-5.11.8); the libraries member is parsed
+  after the stamps, so a v1 payload cannot import as an empty board.
 - Paths are references, relative inside the app folder, so a folder that moved together
-  re-resolves on import. Any relative path — a sound's or the loop's — whose components
+  re-resolves on import. Any relative path — a member's or the loop's — whose components
   climb out of the app folder (`..`) MUST be refused on import; an absolute path is
   accepted, since audio outside the app folder is referenced and never copied. Audio
   files are never copied into the bundle or out of it.
@@ -351,9 +382,9 @@ relative; anything outside is absolute.
 
 | Screen | Contents |
 | --- | --- |
-| **Board** | Title bar (logo, library tabs, window buttons), toolbar (search, RAM pill), grid or list of sounds, sidebar (scrollable: outputs + link, gain, stop-all, loop; pinned footer: credit, meter, Settings). |
+| **Board** | Title bar (logo, library tabs, window buttons), toolbar (search, RAM pill), grid or list of bins, sidebar (scrollable: outputs + link, gain, stop-all, loop; pinned footer: credit, meter, Settings). |
 | **Settings** | Left rail (Back + Playback/Appearance/Window, General pinned), editable main column, read-only info column on wide windows, same title/status bars. |
-| **Modals** | Hotkey capture, rename (sound or library), delete library, set gain (trim), import confirmation, reset-all confirmation, activity log. |
+| **Modals** | Hotkey capture, rename (bin or library), bin editor, delete library, set gain (trim), import confirmation, reset-all confirmation, activity log. |
 
 ### 7.2 Layout invariants
 
@@ -382,9 +413,9 @@ breakpoint, so the main column can never be too narrow for its own rows.
 | --- | --- |
 | UI-1 | Modals use `egui::Modal` with a transparent backdrop: the board stays visible, input behind is blocked, and nothing is dimmed. |
 | UI-2 | All close buttons are the same control: dark X, red fill and red X on hover. |
-| UI-3 | Cards and rows share the same chrome: name, hotkey pill, RAM chip, missing state, volume bar, progress line, context menu. |
+| UI-3 | Cards and rows share the same chrome: bin name, hotkey pill, RAM/arming chip, missing state, volume bar or `N sounds`, progress line, context menu. A one-file bin shows the level bar; a multi-file bin shows its count and, while a pick sounds, `now: <file>`. |
 | UI-4 | Volume uses one logarithmic curve everywhere; the bar fill and percentage are derived from the same value. The bar has no icon, and it consumes the scroll wheel while the pointer is over it, so the page does not scroll while a value is being wheeled. While the bar is being dragged the wheel falls through (the drag owns the value). |
-| UI-5 | Drop target highlights only while a drag is over the window. Library tabs are drop targets too: the tab under the pointer tints, and dropping a card there moves the sound to that library (the same move as the context menu, and a drop on the sound's own library is a no-op) without changing the active library. |
+| UI-5 | Drop target highlights only while a drag is over the window. A card body merges, `Alt` over a card inserts before/after by the pointer's half, a gap or the empty board inserts at the nearest card boundary, and a library tab moves the bins there (a drop on the bins' own library is a no-op). The merge target tints and shows `+N`; an insertion shows a line. |
 | UI-6 | Status messages are terse and never stack duplicates for the same event: a repeated message refreshes the newest entry instead of adding another, and the log keeps the last 200 entries. |
 | UI-7 | Modals centre on the content area currently shown (board or Settings), not on the window, so a modal opened from Settings is not offset toward the sidebar. |
 | UI-8 | A card surface lifts its fill on hover through one shared treatment (same fill, alpha and easing everywhere); the loop and stop-all widgets read identically on hover, and their resting appearance is unchanged. |
@@ -394,16 +425,18 @@ breakpoint, so the main column can never be too narrow for its own rows.
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+O` | Add sounds |
+| `Ctrl+O` | Add sounds (one card per file) |
+| `Ctrl+Shift+O` | Add the chosen files as one bin |
 | `Ctrl+F` | Focus search |
+| `Ctrl+G` | Group the selected bins into one bin (two or more selected) |
 | `Ctrl+L` | Toggle grid/list |
 | `Ctrl+,` | Settings |
-| `Ctrl+Z` | Undo removal |
+| `Ctrl+Z` | Undo the last delete, member removal, merge or group |
 | `Ctrl+Q` | Quit |
-| `Esc` | Close popup → leave Settings → cancel a live drag → clear search → clear the selection → stop playback |
-| `Delete` | Remove selected |
-| `Space` | Play the focused sound (a multi-selection stays selected) |
-| `F2` | Rename selected (exactly one) |
+| `Esc` | Close popup → leave Settings → close the bin editor → cancel a live drag → clear search → clear the selection → stop playback |
+| `Delete` | Remove the selected bins |
+| `Space` | Play the focused bin (a multi-selection stays selected) |
+| `F2` | Rename the selected bin (exactly one) |
 | `Ctrl+Tab` | Next library (opt-in: Settings → Window, `cycle_tabs_ctrl_tab`, default off) |
 | `Ctrl+Shift+Tab` | Previous library (same opt-in; both wrap around) |
 
@@ -501,8 +534,8 @@ Rules that enforce them:
 
 | Failure | Required behaviour |
 | --- | --- |
-| Sound file missing | Card marked; triggering logs an error; relink via context menu → Locate. |
-| Sound decode fails | Log entry with the reason; the sound stays registered. |
+| Member file missing | Card shows `N missing` and the tooltip names the members; triggering a bin whose every member is missing logs `"<bin>" has no available sounds` once; relink from the editor row (or the one-file bin's context menu → Locate). |
+| Member decode fails | Log entry with the reason; the member stays registered and the bin keeps its other members. |
 | Loop file missing/corrupt | Loop state `Error`; mixer parks; retry available. |
 | Device unplugged | Slot stops, `DeviceError` logged, `device_ready` cleared, route restartable. |
 | Configured device absent | The stored endpoint is kept. The slot plays on a substitute (default, else first; Cable prefers a cable/virtual device). The activity log names the device that is actually playing. |
@@ -511,9 +544,11 @@ Rules that enforce them:
 | Save fails | `save_failed` set, warning logged, no empty file written. |
 | Tray unavailable | `minimize_to_tray` disabled in Settings; minimize falls back to the taskbar. |
 | Keyboard hook blocked | Log entry; app remains usable with the board and tray menu. |
-| Hotkey conflict | The capture dialog refuses the combination and names its owner; a conflict found on load, tab switch or stop-all change unbinds the losing sound (hotkey cleared, RAM off) and logs it. |
-| Blocked chord | Capture refuses it with `<chord> is a system shortcut and can't be used` and saves nothing; one found in the config is unbound at load (sound or stop-all), the sound is kept, and a warning is logged (FR-5.7.11). |
-| RAM preload refused | The sound streams from disk and the log says so once per verdict: `"<name>" is too big; Streaming from disk` for the size caps (per-sound bytes, the RAM budget, the process ceiling), `"<name>" is too long; Streaming from disk` when the sound cannot fit the per-sound bound, `"<name>" streams from disk: the 16 sound preload limit is reached` when the count cap binds, and `"<name>" streams from disk: the process memory usage could not be read` when the ceiling cannot be measured. Nothing is evicted for a refusal the cache cannot pay for (FR-5.3.11). An empty decode is a load failure, not a refusal: the card shows the error and the sound stays registered. |
+| Hotkey conflict | The capture dialog refuses the combination and names its owner; a conflict found on load, tab switch or stop-all change unbinds the losing bin (hotkey cleared, every member's RAM off) and logs it. |
+| Blocked chord | Capture refuses it with `<chord> is a system shortcut and can't be used` and saves nothing; one found in the config is unbound at load (bin or stop-all), the bin is kept, and a warning is logged (FR-5.7.11). |
+| RAM preload refused | The member streams from disk and the log says so once per verdict, using the bin's name: `"<bin>" is too big; Streaming from disk` for the size caps (per-member bytes, the RAM budget, the process ceiling), `"<bin>" is too long; Streaming from disk` when the member cannot fit the per-sound bound, `"<bin>" streams from disk: the 16 sound preload limit is reached` when the count cap binds, and `"<bin>" streams from disk: the process memory usage could not be read` when the ceiling cannot be measured. Nothing is evicted for a refusal the cache cannot pay for (FR-5.3.11). An empty decode is a load failure, not a refusal. |
+| Merge or group | One undo restores the source bins at their old positions, removes the members they contributed, and gives back a chord the target borrowed. |
+| Last member removed | The bin disappears and its hotkey is freed; one undo restores the bin with that member. |
 | Theme id missing | Graphite is used, a warning names the missing id and the available ones, and the stored id is corrected to `graphite` (FR-5.10.8). |
 
 ## 10. Non-goals
@@ -526,6 +561,9 @@ Rules that enforce them:
 - Installer, MSI, or registry integration.
 - Network playback or remote control.
 - Native look-and-feel; the UI is intentionally custom-drawn.
+- Nested bins, a bin inside two bins, per-member hotkeys, or a per-bin volume/gain.
+- Reordering members inside a bin, or dragging a file out of a bin (remove it and add
+  it again).
 
 ## 11. Acceptance criteria
 
@@ -533,27 +571,32 @@ A release is acceptable when all of the following hold.
 
 1. `cargo test` is green, `cargo fmt --check` is clean and `cargo clippy --all-targets -- -D warnings` is clean.
 2. Fresh folder, no config: the app opens on the board with one `Main` library.
-3. Add, rename, delete, undo, search, drag between libraries all behave per §5.3.
+3. Add files (as one-file bins and as one bin), rename, merge, group, delete, undo,
+   search, member removal and drag (merge vs `Alt` insert, library move) all behave per
+   §5.3.
 4. Both outputs play the same sound; per-slot volume and link work; master gain is audible.
 5. Loop: choose, play, stop, missing file, corrupt file, both routes off and back on.
 6. Hotkeys: trigger while another app is focused and the keystroke still lands.
 7. Tray: hide, restore, hide again, Stop all, Quit; no taskbar button while hidden.
 8. Settings: every control saves immediately and survives a restart. Reset all settings
    (General) restores every settings field after its confirmation and touches no
-   library, sound or audio file; no page offers its own reset.
+   library, bin, member or audio file; no page offers its own reset.
 9. Backup: export a config bundle, import it into a fresh config, and the board —
-   libraries, sounds, volumes, trims, hotkeys, settings — returns exactly; a foreign,
-   corrupt or newer bundle is refused and changes nothing.
-10. Delete a library: move its sounds, delete its sounds and cancel each behave as
-    stated; audio files are untouched and the last library cannot be deleted.
-11. Trim: a per-sound gain change is audible on a voice that is already sounding, and a
+   libraries, bins, members, levels, trims, hotkeys, settings — returns exactly; a
+   foreign, corrupt or newer bundle is refused and changes nothing.
+10. Delete a library: move its bins, delete its bins and cancel each behave as stated;
+    audio files are untouched and the last library cannot be deleted.
+11. Trim: a per-member gain change is audible on a voice that is already sounding, and a
     boost past full scale clips instead of being refused.
 12. Hotkeys: capture refuses a chord that is already taken and names its owner; a
-    conflict found on load or when stop-all changes unbinds the losing sound, logs it,
-    and that sound still plays by click.
+    conflict found on load or when stop-all changes unbinds the losing bin, logs it, and
+    that bin still plays by click.
 13. Theme: edit a colour in `config/themes`, reload, see it; delete a token, see the fallback.
 14. Budgets: `--stats` shows ≤1 fps idle, ≤25 mixer wakeups/s, hidden CPU ≤0.3 % total,
     private working set ≤100 MB.
+15. Bins: a multi-file bin plays a different member each press until the cycle ends,
+    never the same member twice in a row; only its next pick is resident and a one-file
+    bin stays resident; a 0.6.0 config upgrades with its hotkeys and levels intact.
 
 ## 12. Versioning and compatibility
 
@@ -565,9 +608,10 @@ A release is acceptable when all of the following hold.
   enough to promise backwards compatibility.
 - Releases are tagged `vMAJOR.MINOR.PATCH`.
 - Config files carry their own `version` field; readers MUST accept older versions and
-  write the current one. A file from a **newer** build is read, unknown fields are dropped
-  (FR-5.11.4) and the next save writes the current version — running an older build after
-  a newer one is therefore lossy. A bundle from a newer build is refused instead (FR-5.9.11).
+  write the current one. A v2 `libraries.json` upgrades to v3 on load (FR-5.11.8). A file
+  from a **newer** build is read, unknown fields are dropped (FR-5.11.4) and the next
+  save writes the current version — running an older build after a newer one is
+  therefore lossy. A bundle from a newer build is refused instead (FR-5.9.11).
 
 ## 13. Open questions
 

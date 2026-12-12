@@ -40,7 +40,9 @@ slot), 20 min = preload only, Esc ladder has five rungs, Space plays the focused
 RAM switch edits the default and is never disabled, verdicts survive a tab round trip
 (sync_retain), stream buffer is 65 KB, hotkey conflicts follow tab order (never "newest
 wins"), second launch posts through the hotkey service, legacy read errors are reported,
-block drops on themselves are no-ops, save deadline capped` · `Details live in git
+block drops on themselves are no-ops, save deadline capped` · `2026-12-12 — 0.7.0 bins:
+schema v3 + version-aware parse, `playback/bins` pick/arm registry, bin board + editor,
+merge/group/drag, undo enum, lookahead preload` · `Details live in git
 history.`
 
 ## 1. Repository layout
@@ -61,13 +63,13 @@ SoundDeck/
     ├── README.md                                 ← the manual that ships in the zip
     └── src/
         ├── main.rs       boot: single instance, window, --diag/--stats
-        ├── app.rs        all UI state + actions (~9.7k lines)
+        ├── app.rs        all UI state + actions (~11k lines)
         ├── model.rs      paths, extensions, formatting
         ├── hotkeys.rs    keyboard hook, hidden window, tray
         ├── stats.rs      --stats counters
         ├── icon.rs       PNG → window/tray icon
         ├── audio/        engine (mixer), wasapi (devices), reader, decode, resample, stream
-        ├── playback/     mod (registry), policy (RAM-vs-disk), lock (file lock)
+        ├── playback/     mod (registry), bins (pick/arm), policy (RAM-vs-disk), lock (file lock)
         ├── storage/      mod (schemas), io (atomic writes), migrate (legacy import),
         │                 bundle (one-file export/import)
         └── ui/           theme*.rs, volume.rs, anim.rs (paint-side only)
@@ -86,7 +88,7 @@ triggers via **global hotkeys that work while the app is minimized**.
 GLOBAL KEYBOARD (hook thread) ──┐
 CLICK in UI (app.rs) ─► Action ─┤
                                 ▼
-                     Playback::play(sound id)
+                     Bins::play(bin id) ─► Playback::play(member id)
                       │                     │
             samples in RAM?              no │
                  yes ▼                     ▼
@@ -139,22 +141,30 @@ Files convert once at decode; devices convert once at output. SFX go to *both* o
 `App::new`: unpack config → install theme (converts a 0.5.0 `.md` theme once, seeds
 `config/themes/*.json` from embedded palettes only while the folder holds no theme file) →
 parse stop-all hotkey → build
-`sounds`/`libraries` + per-sound `search_key` → create `Engine` + `Playback`, register
-sounds → enumerate devices (Monitor = default output; Cable = first "cable"/"virtual"-named
-device) → start hotkey/tray service → record JSON fingerprints (so the first save rewrites
-nothing).
+`bins`/`libraries` + per-bin `search_key` → create `Engine` + `Playback`, register every
+member → create `Arc<Bins>` → enumerate devices (Monitor = default output; Cable = first
+"cable"/"virtual"-named device) → start hotkey/tray service (it takes `Arc<Bins>`) →
+record JSON fingerprints (so the first save rewrites nothing).
 
 ### 2.4 Storage (`storage/`)
 
 Two versioned JSON files in `config/`: `settings.json` (theme, layout, device ids +
 names, volumes, master gain dB, link flag, loop settings, toggles, stop-all hotkey,
 `cycle_tabs_ctrl_tab`) and
-`libraries.json` (libraries = tabs; sounds nested with id, name, path, hotkey, volume,
-`gain_db`, `ram`). `ram: null` inherits the global preload switch. Paths inside the app folder are
+`libraries.json` (libraries = tabs; each holds `bins`, and a bin nests its `sounds`
+members with id, path, volume, `gain_db`, `ram`; the bin owns id, name and hotkey).
+`ram: null` inherits the global preload switch. Paths inside the app folder are
 stored **relative** (portable); outside, absolute. Audio files are referenced, never
 copied (SPEC FR-5.3.14: the app never creates/renames/deletes audio files). A silenced
 slot stores the label `None (silent)` as its device **name** with a `null` id, so a
 restart cannot re-resolve it to a device.
+
+- **Version-aware parse**: `libraries.json` is read as `serde_json::Value` first, then
+  `version` (and shape when the stamp is absent) decides v3 or v2→v3. This is mandatory:
+  every struct is container-`#[serde(default)]` and unknown fields are ignored, so a v2
+  file would otherwise parse as an empty v3 board. The same parser runs against the main
+  file, `.tmp` and `.bak`, and a bundle's `libraries` member goes through it too.
+  `io::load_with` is the seam; `io::load_json` is the settings-only wrapper.
 
 - **Atomic write** (`io.rs`): write `.tmp` → rotate current → `.bak` (only when the
   current main still parses) → rename `.tmp` in; rename failure retries via a
@@ -162,12 +172,17 @@ restart cannot re-resolve it to a device.
 - **Recovery order**: main → `.tmp` (promote) → `.bak` (copy back) → defaults. A
   corrupt main file is preserved as `.corrupt` (FR-5.11.3).
 - **Normalize** on every load: clamp volumes 0..1, master gain 0..12 dB and every
-  per-sound trim through `engine::clamp_gain_db`, unique non-zero ids, fill empty names,
-  bump `version`.
+  per-member trim through `engine::clamp_gain_db`, unique non-zero ids in two spaces
+  (bins and members), non-empty bin names, blank paths and empty bins dropped, and
+  board-wide duplicate paths removed on **normalised path strings** (trimmed, forward
+  slashes, lower case — never a filesystem call, so a load cannot canonicalise over a
+  network share), bump `version`.
 - **Migration** (`migrate.rs`): legacy `sounddeck.json` imported once, and only while
   *neither* new file exists (an existing board is never rotated away); libraries
   written first, settings last; legacy renamed `sounddeck.v1.json.bak` (`.bak.2`,
   `.3`, … if taken — backups and `.corrupt` snapshots never clobber an earlier one).
+  A v2 (0.6.0) `libraries.json` upgrades on load: each sound becomes a one-file bin
+  with the same id, name and hotkey, and its file keeps id, path, volume, trim and RAM.
   A legacy file that exists but cannot be read is reported and left in place (a later
   launch can still import it); a file that parses but is invalid is preserved as
   `.corrupt` and the app starts fresh.
@@ -177,9 +192,11 @@ restart cannot re-resolve it to a device.
   serializer: the fingerprint string and the file are the same bytes (`save_*` just
   writes what `serialize_*` produced).
 - **Export/import** (`bundle.rs`): one JSON bundle `{app, bundle, settings, libraries}`
-  built from those same structs; import validates the stamps, `normalize()`s, and
-  `App::apply_import` swaps the board only after the user confirms. Settings export is
-  the only writer of a user-chosen file (`io::write_text_atomic`, no rolling `.bak`).
+  built from those same structs; `bundle` is 2, imports accept 1..=2, a v1 bundle's v2
+  libraries payload upgrades through the config parser, and a newer bundle is refused.
+  Import validates the stamps, `normalize()`s, and `App::apply_import` swaps the board
+  only after the user confirms. Settings export is the only writer of a user-chosen
+  file (`io::write_text_atomic`, no rolling `.bak`).
 - **Reset** (`Settings::reset_all`): every settings field back to its default, from
   General → Reset behind the confirmation. There is no per-page reset; a
   `SETTINGS_PAGE_FIELDS`/`BOARD_OWNED` coverage test names any field that is neither
@@ -187,7 +204,19 @@ restart cannot re-resolve it to a device.
 
 ### 2.5 Playback registry & RAM policy (`playback/`)
 
-`Playable` per sound: path, volume, `gain_db` trim, `samples: Option<Arc<Vec<f32>>>`
+**Bins** (`playback/bins.rs`): the triggerable unit. `Bins` owns one `BinState` per bin
+(members with `present`/`armable`, `arm_allowed`, a shuffled `bag`, `last_played`,
+`armed`) and calls `Playback`. It is an `Arc` held by `App` **and** `HotkeyService`;
+the hook thread calls `bins.play(bin_id)`, so a press never waits for a frame. Lock
+order is `Bins` → drop → `Playback` → drop → engine: registry methods return an
+`ArmPlan` and the retains happen after the guard drops. `set_bin`/`retain_bins`/
+`clear`/`mark_missing` are the write API; `BinEvent::{Played, Empty}` is drained by
+`App` for the flash, `playing_member` and the empty-bin log. Pick rule: pop the bag,
+reshuffle when empty with the last play kept out of the first slot; only the bag front
+is armed, and a one-file bin stays resident. Arming uses `sync_retain`; only a user's
+per-member toggle uses `set_retain`.
+
+`Playable` per member: path, volume, `gain_db` trim, `samples: Option<Arc<Vec<f32>>>`
 (resident), `loading`/`pending_play`, `error`/`missing`, `FileLock`, `refused`,
 `duration`, `probe_pending`, `generation`, `retain`, `last_used` (LRU). `duration`
 starts `None` for a streamed sound, so the card draws no progress line until a
@@ -200,7 +229,8 @@ and the live paths all call it. Trigger, deferred play, and both live changes
 (`set_volume`, `set_gain`) read it from the same snapshot; the engine itself only knows
 linear gain.
 
-**`play(id)` trigger algorithm** (UI *or* hotkey thread):
+**`play(id)` trigger algorithm** (UI *or* hotkey thread; `id` is a member id, and a bin
+press reaches it through `Bins::play`):
 1. Samples resident? → `engine.play` instantly.
 2. File gone? → `Failed{missing}` event (the UI logs it; relinking is context-menu → Locate).
 3. Already decoding? → `pending_play = true`.
@@ -304,16 +334,16 @@ swallowed the chord and egui saw no event, derives it from the physical keyboard
 (`held_chord`, same `KEYS`/`Mods::from_keys` tables the hook matches with); pass-through
 means Windows also acts on the chord (README warns). Duplicate chords are **refused** at
 capture; conflicts introduced elsewhere are unbound deterministically — the stop-all
-chord outranks every sound and the first sound in tab order outranks later ones (never
+chord outranks every bin and the first bin in tab order outranks later ones (never
 "newest wins": recency plays no part; `chord_owner` / `duplicate_sounds` in `hotkeys.rs`
 own the rules, FR-5.7.5). `BLOCKED_CHORDS`
 + `blocked_reason` own the never-bindable set, and `parse_bindable` is the config-facing
-parser — so a hand-edited blocked chord is unbound at load (sound or stop-all) with a
-warning, the sound kept (FR-5.7.11). The blocklist is the exact set SPEC lists: `Esc`,
+parser — so a hand-edited blocked chord is unbound at load (bin or stop-all) with a
+warning, the bin kept (FR-5.7.11). The blocklist is the exact set SPEC lists: `Esc`,
 `Ctrl+Tab` and `Ctrl+Shift+Tab` are deliberately not in it, and a duplicate that arrives
-only in the config is reported. Only the active library's hotkeys are bound;
-switching tabs rebinds. Injected keystrokes (`SendInput`, macros, Stream Deck) are
-honoured like real ones — SPEC FR-5.7.12 says so. The hook is best-effort against
+only in the config is reported. Only the active library's bins are bound; switching tabs
+rebinds. Injected keystrokes (`SendInput`, macros, Stream Deck) are honoured like real
+ones — SPEC FR-5.7.12 says so. The hook is best-effort against
 elevated windows/AV (FR-5.7.8 — documented, not hidden). Tray: double-click show/hide,
 right-click menu (Show/Hide, Stop all, Quit), tooltip updated every 3 s. The second
 launch's `SHOW_MSG` runs the same show path as a tray double-click, so it clears the
@@ -350,17 +380,24 @@ NFR-8.1.x). While `dirty`, the interval is also capped at the remaining
 volume sliders + link → optional master gain 0..+12 dB right-click-reset → **Stop all**
 button (no key; the key is set in Settings) → loop card; pinned footer: credit → peak
 meter → Settings button), toolbar (search, RAM
-pill), grid/list of the active library, cards/rows (name, hotkey pill, RAM chip, missing
-state, log-curve volume bar, progress line — drawn only once the total duration is known —
-context menu with **Set gain…** between Stop and Rename, label only: the dialog carries
-the value). The toolbar and the grid both size from `board_content_width(ui)` (available
+pill), grid/list of the active library. Cards and rows are **bins**: name, hotkey pill,
+RAM/ARMING/DISK chip, missing count, and either the log-curve volume bar (one-file bin)
+or `N sounds` (multi-file bin); a multi-file card shows `now: <file>` while a pick sounds
+and ~2 s after, and the progress line appears once the duration is known. The chip and
+**Edit bin…** open the bin editor (one row per member: name click auditions, volume,
+gain, preload, armed marker, Locate, remove); a one-file card keeps its direct
+context-menu shortcuts (Set gain, Locate, Show in Explorer). The toolbar and the grid both size from `board_content_width(ui)` (available
 width minus the floating scroll-bar gutter), so the RAM pill and the last column share a
 right edge at any window width. Selection lives in `Selection { ids, anchor }`: a plain
-click plays and collapses to one, Ctrl+click toggles, Shift+click takes the visible range,
-and a drag on empty board space is a marquee. Delete removes the batch as one undoable
-`UndoDelete` (ascending-index restore); the context menu on a multi-selection offers
-**Move N sounds to** / **Remove N sounds**, and a selected card drags the whole block.
-Deleting a library opens a dialog (`deleting`): move its sounds to a chosen library, or
+click plays and collapses to one bin, Ctrl+click toggles, Shift+click takes the visible
+range, and a drag on empty board space is a marquee. Delete removes the batch as one
+undoable `Undo::DeleteBins` (ascending-index restore); the context menu on a
+multi-selection offers **Move N bins to** / **Group N bins…** / **Remove N bins**, and a
+selected card drags the whole block. Drag: a card body merges, `Alt` inserts before/after
+by the pointer half, a gap or empty area inserts at the nearest boundary, a tab moves the
+bins, and files dropped on a card append to it. `Ctrl+G` groups, `Ctrl+Shift+O` adds files
+as one bin.
+Deleting a library opens a dialog (`deleting`): move its bins to a chosen library, or
 remove them from the board (files untouched); cancel leaves everything alone. An empty
 library has nothing to move or remove, so it is deleted straight away with no dialog
 (`confirm_delete_library(id, LibraryDeleteOutcome::Remove)`), and the log stops at
@@ -439,7 +476,7 @@ Dependencies point downward (arrows = "may use"):
 ```
 app.rs ──► playback/ ──► audio/          app.rs ──► ui/ (paint only)
    │            └──► storage/ (schemas)      app.rs ──► storage/, hotkeys(), model
-   └──► audio/ (Engine handle)            hotkeys.rs ──► playback (play/stop only)
+   └──► audio/ (Engine handle)            hotkeys.rs ──► playback (stop only), playback::bins (play)
 audio/* ─► nothing above it              ui/* ─► egui + theme only, never app state
 ```
 
@@ -449,8 +486,10 @@ audio/* ─► nothing above it              ui/* ─► egui + theme only, neve
   `audio::engine::clamp_gain_db` (and reads `SOUND_GAIN_MIN_DB`/`MAX_DB`), because the
   clamp and the conversion must come from one definition (FR-5.3.17).
 - **One decision, one place**: RAM-vs-disk = `policy.rs` (`route`/`Refusal::message`/
-  `evictable`); missing-file = `Playback::info`;
-  volume curve = `ui/volume.rs`; per-sound level = `engine::effective_gain` (volume ×
+  `evictable`); missing-file = `Playback::info`; the pick and the arm =
+  `playback/bins.rs` (`Registry::pick`/`sync_arm`); duplicate paths =
+  `storage::normalised_path`; merge/group = `app::merge_into`/`group_into`;
+  volume curve = `ui/volume.rs`; per-member level = `engine::effective_gain` (volume ×
   dB trim) with `engine::clamp_gain_db` as the only range clamp; never-bindable chords =
   `hotkeys::BLOCKED_CHORDS`; theme id = the file stem, theme name = the `name` field.
   Cross-thread talk = channels drained on the UI thread.
@@ -508,7 +547,9 @@ audio/* ─► nothing above it              ui/* ─► egui + theme only, neve
 | --- | --- |
 | A setting | field + `Default` + `normalize()` clamp + `#[serde(default)]` → control in the right `settings_page_*` → consumer + `mark_dirty()` → classify the field in `SETTINGS_PAGE_FIELDS` or `BOARD_OWNED` (storage coverage test) → test if clamped → SPEC §6.1 + README |
 | A theme token | `Palette` field → default in `theme_defaults.rs` → one `Colour` variant + one `COLOUR_TOKENS` row in `theme_file.rs` (the JSON parser, the template and the field-coverage test all follow from that one table) → use `theme::token()` |
-| A sound action | `Action` variant → `handle_actions` arm → trigger in `sound_item`/context menu |
+| A sound action | `Action` variant → `handle_actions` arm → trigger in `bin_item`/`bin_context_menu`; board actions carry bin ids |
+| A member action | `Action` variant taking a member id → `handle_actions` → the one setter (`set_member_volume`/`set_member_gain`/`toggle_member_ram`); file actions stay member-keyed |
+| A merge or group | extend `merge_into`/`group_into` and the `Undo::Merge`/`Undo::Group` restore; never re-implement the append or hotkey rule |
 | A Settings tab | `SettingsTab` variant + `title()` + `ALL` → rail item (General stays pinned) → `settings_page_*` + `settings_content` match; status panels go through `settings_columns(main, info)` |
 | A Settings row | `settings_row` (or `settings_value` / `settings_toggle` / `settings_status_row` / `settings_hotkey_row`) — never a hand-rolled `horizontal`; `control_width` reserves the control column, `settings_detail(_colored)` for a line under it. Geometry = `SETTINGS_*` consts only (SPEC FR-5.9.13) |
 | A volume | only `ui/volume.rs` — store linear, display via `to_position`/`percent_text` |
@@ -569,6 +610,10 @@ Behaviour lives in SPEC.md. The ones agents most often get wrong:
 | **Chrome text is not selectable** (`interaction.selectable_labels = false`): copying text out of the log or About is deliberately lost | SPEC UI-9 |
 | No progress bar until duration is known | decided 2026-10-28 |
 | A user `Graphite.json` **is** the built-in seed file (Windows names are case-insensitive; the stem is the id) — there is no "alongside" case | decided 2026-10-29 |
+| Bins are the trigger unit: a press plays one member from a shuffled bag, never the same twice in a row while there is a choice | SPEC FR-5.3.21 |
+| Drag: a card body merges, `Alt` inserts, a gap inserts, a tab moves; files dropped on a card append to it | SPEC FR-5.3.24 |
+| Preload is lookahead: only the next bag member is armed; one-file bins stay resident; arming uses `sync_retain` | SPEC FR-5.3.11 |
+| Merge keeps the target's name/hotkey and takes the first source chord when it has none; one undo. Removing the last member deletes the bin | SPEC FR-5.3.22/5.3.26 |
 
 Scope exclusions: SPEC §10 Non-goals. `plan.md` is the work list — implement items in
 order; parallel work only on disjoint file sets (`app.rs`/`hotkeys.rs` serial); mark
