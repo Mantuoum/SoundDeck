@@ -1086,9 +1086,9 @@ impl App {
                     self.log(StatusKind::Info, "Stopped all sounds");
                     ctx.request_repaint();
                 }
-                ServiceEvent::Pressed(id) => {
+                ServiceEvent::Pressed(_id) => {
                     #[cfg(debug_assertions)]
-                    eprintln!("[hotkey] pressed bin {id}");
+                    eprintln!("[hotkey] pressed bin {_id}");
                     // The pick and its flash arrive on the bin event channel, for
                     // clicks and hotkeys alike; this only wakes the frame.
                     ctx.request_repaint();
