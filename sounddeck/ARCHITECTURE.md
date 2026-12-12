@@ -90,7 +90,7 @@ service. Everything lives beside the executable.
 - Everything that is not resident streams: one bounded channel (8 × 1024 frames,
   ~65 KB) regardless of file length. No playback path decodes a whole file.
 - `show_ram_state` (default off) controls the chips, counts and toolbar pill; the
-  per-member preload toggle lives in the bin editor (Settings has only the global
+  per-member preload toggle lives in the bin drawer (Settings has only the global
   switch).
 - A panic writes `crash.log` next to the executable before aborting
   (`panic = "abort"` leaves no other trail).
@@ -302,7 +302,7 @@ frame, and the UI drains `BinEvent::{Played, Empty}` for the flash and the empty
   boundary (unless it is the only one); missing members are pruned; a press during an
   arm's decode waits for it (`pending_play`) instead of re-rolling.
 - **Preload:** only the bag front is armed. A one-file bin keeps its only member
-  resident. Arming uses `sync_retain` (verdicts survive); the editor's per-member toggle
+  resident. Arming uses `sync_retain` (verdicts survive); the drawer's per-member toggle
   uses `set_retain`.
 - **Locking:** registry methods return an `ArmPlan`; `Bins::apply` calls `Playback` only
   after the registry guard is dropped (`Bins` → `Playback` → engine). `set_bin`,
@@ -569,13 +569,17 @@ above-normal so audio still meets its deadlines.
   shows `now: <file>` while a pick sounds and ~2 s after); the progress line appears once
   the playing member's total duration is known. The context menu is Play, Stop,
   **Edit bin…**, Set hotkey, Move to, RAM actions and Remove; a one-file bin also keeps
-  Set gain…, Locate and Show in Explorer. The chip opens the bin editor.
-- **Bin editor:** a modal with the bin name, Add sounds… and Done, and one scrollable row
-  per member: name (truncated, tooltip = path, click auditions), volume bar, gain value
-  (opens the shared gain dialog for that member), per-member preload toggle, the armed
-  marker, Locate when missing, and remove. Edits are collected as `Action`s and applied
-  after the modal returns.
-- **Actions:** cards/rows, the library bar and the editor push `Action` values;
+  Set gain…, Locate and Show in Explorer. The chip and the `N sounds` control open the
+  drawer.
+- **Bin drawer:** an inline panel under the card or row, not a modal, so the card stays
+  visible and playable. It has the bin name, Add sounds… and Done, and one row per member:
+  name (truncated, tooltip = path, click auditions), volume bar, gain value (opens the
+  shared gain dialog for that member), per-member preload toggle, the armed marker,
+  Locate when missing, and remove. Edits are collected as `Action`s and applied by the
+  board's normal action pass. One drawer is open at a time (`App::open_bin`); `Esc`
+  closes it, and it closes itself when its bin is deleted, moved to another tab or
+  hidden by a filter. The drawer is excluded from the card/row drop rects.
+- **Actions:** cards/rows, the library bar and the drawer push `Action` values;
   `handle_actions` drains one buffer per frame. Board actions carry **bin** ids; per-file
   actions (volume, gain, Locate, audition, preload) carry **member** ids. Singleton chrome
   (sidebar, title bar, status bar, Settings, tray) mutates directly.
@@ -642,13 +646,13 @@ above-normal so audio still meets its deadlines.
   `cache_usage`) are cached in `PlaybackStats`; the theme list is cached in
   `theme_choices` and rebuilt on reload.
 - Board-only shortcuts are disabled while Settings is open; `Ctrl+Q` still quits.
-- While a text field has focus (`ctx.memory().focused()`), every board shortcut is
+- While a text field has focus (`ctx.text_edit_focused()`), every board shortcut is
   suppressed: add files, focus search, layout, undo, delete, play, rename. `Ctrl+Q`
   and `Ctrl+,` stay available, and `Esc` never stops playback from a focused field.
 
 ### Modals
 
-Capture hotkey, rename, **bin editor**, set gain, delete library, import confirmation,
+Capture hotkey, rename, set gain, delete library, import confirmation,
 reset-all confirmation and activity log use `egui::Modal` with a **transparent** backdrop,
 so the board stays visible without a dim layer and input cannot leak through. They share
 `modal_header` + `close_button` (red hover), are anchored on `App::content_rect` — the
@@ -751,24 +755,26 @@ duplicate member ids are skipped, the target keeps its name and hotkey (or takes
 first source chord), the sources leave the board, and the result is one `Undo::Merge`
 record. `Ctrl+G` calls `group_into`: a new bin at the first source's position with the
 first name/hotkey and every member in tab order, recorded as `Undo::Group`. A member
-removed from the editor records `Undo::RemoveMember` (the last member records
+removed from the drawer records `Undo::RemoveMember` (the last member records
 `Undo::DeleteBins`). `Ctrl+Z` dispatches on the enum; `undo_merge` gives a borrowed chord
 back and removes exactly the contributed members. Any add/remove/merge/group/move/import/
 library delete clears the slot.
 
-### Bin editor
+### Bin drawer
 
-The RAM chip, **Edit bin…**, or a multi-file card's count row opens `bin_editor_modal`.
-It reads one `info_map` and the registry snapshot, paints one row per member (audition
-on the name, volume, gain, preload, armed marker, Locate, remove), and applies the
-collected `Action`s after the modal returns. **Add sounds…** appends through
-`append_files_to_bin`; **Done** closes.
+The RAM chip, **Edit bin…**, or a multi-file card's `N sounds` control opens
+`App::open_bin`. The board paints `bin_drawer` under that card (grid) or row (list), from
+one `info_map` and the registry snapshot, with one `member_row` per member (audition on
+the name, volume, gain, preload, armed marker, Locate, remove). **Add sounds…** appends
+through `append_files_to_bin`; **Done** and `Esc` close. Because it is inline, the board
+stays interactive and its actions flow through the same per-frame buffer; nothing is
+applied from a modal callback.
 
 ### Missing files
 
 `Playback::info` reports missing if no samples and the path is gone. A card shows
 `N missing` and the tooltip names the members; triggering a bin with every member missing
-logs `"<bin>" has no available sounds` and does nothing else. `Locate` in the editor (or
+logs `"<bin>" has no available sounds` and does nothing else. `Locate` in the drawer (or
 the one-file card's context menu) opens the picker; `relink_member` updates the path and
 the bin's search key, then refreshes presence. The folder is never scanned automatically.
 
@@ -780,7 +786,7 @@ the sidebar row can be hidden in Settings → Window.
 All values are persisted immediately (debounced).
 
 A member also carries a `gain_db` trim (`-12..=+12`, default `0`), set from the one-file
-card's context menu or the bin editor row (**Set gain…** dialog: slider + numeric field,
+card's context menu or the drawer row (**Set gain…** dialog: slider + numeric field,
 0.5 dB steps, nothing applied before OK). `audio::engine::effective_gain(volume, gain_db)`
 is the only place the two are multiplied and `engine::clamp_gain_db` the only range clamp;
 `Playback::play` / `set_volume` / `set_gain` hand the engine that one linear gain, so a
@@ -887,7 +893,7 @@ cargo build --release
 - UI layout and interaction are checked manually via screenshots (the development
   workflow uses `PrintWindow` so the app does not need foreground focus).
 - Manual regression list: add/play/relink/remove members, merge/group/add-as-one, the bin
-  editor, tab switching, hotkey RAM, search, grid/list, drag (merge vs insert vs tab),
+  drawer, tab switching, hotkey RAM, search, grid/list, drag (merge vs insert vs tab),
   tray/close, loop play/stop/volume, device change, theme reload, Settings tabs/back/Esc.
 
 ---
@@ -914,7 +920,7 @@ cargo build --release
 
 1. Add a variant to `Action` (a bin id, or a member id for a per-file action).
 2. Handle it in `App::handle_actions`.
-3. Draw the trigger in `bin_item`, `bin_context_menu` or the bin editor.
+3. Draw the trigger in `bin_item`, `bin_context_menu` or the bin drawer.
 4. Keep side effects out of painting.
 
 **Add a member action**
@@ -922,7 +928,7 @@ cargo build --release
 1. Add an `Action` variant carrying the member id.
 2. Handle it through the one setter (`set_member_volume`, `set_member_gain`,
    `toggle_member_ram`) so the live voice and the save share one path.
-3. Trigger it in the editor row, or on a one-file card for muscle memory.
+3. Trigger it in the drawer row, or on a one-file card for muscle memory.
 
 **Change a merge/group rule**
 

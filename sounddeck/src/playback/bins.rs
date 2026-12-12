@@ -241,8 +241,9 @@ impl Bins {
         }
     }
 
-    /// The stored state of one bin. Used by the editor and the editor tests; the
-    /// card reads the whole frame's worth through [`Bins::snapshot`].
+    /// The stored state of one bin. Used by the registry tests; the board reads
+    /// the whole frame's worth through [`Bins::snapshot`].
+    #[cfg(test)]
     pub fn runtime(&self, bin_id: u64) -> Option<BinRuntime> {
         let registry = self.state.lock().ok()?;
         registry.bins.get(&bin_id).map(runtime_of)

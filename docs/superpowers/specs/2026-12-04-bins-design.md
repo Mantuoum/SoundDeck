@@ -1,7 +1,8 @@
 # Bins — design
 
 **Date:** 2026-12-04
-**Status:** approved 2026-12-04 (rev. 3 adds §23 fast creation)
+**Status:** approved 2026-12-04 (rev. 3 adds §23 fast creation); **§13's modal bin
+editor was superseded on 2026-12-12 by an inline drawer** (SPEC FR-5.3.25)
 **Supersedes:** the current "one card = one file" trigger model
 
 ## 1. Intent

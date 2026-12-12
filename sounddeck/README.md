@@ -23,11 +23,13 @@ live in `config/` next to the executable.
   - Make a bin from new files: `Ctrl+Shift+O` (or **Load sounds** → right-click → **Add
     sounds as one bin…**). It is named after the folder the files share, or `New bin`.
   - Fill an existing bin: drop files or a folder straight onto its card, or use
-    **Add sounds…** in the bin editor.
+    **Add sounds…** in the bin drawer.
   - Drag onto a card to **merge** bins into it; hold `Alt` (or drop in a gap) to
     **reorder** instead. A block dropped on a card merges every selected bin.
-  - **Edit bin…** (or click the RAM chip) opens one row per file: volume, gain, preload,
-    **Locate**, remove, and click a file name to hear just that one.
+  - Click `N sounds` on a card (or the RAM chip, or right-click → **Edit bin…**) to
+    expand its drawer under the card: one row per file with volume, gain, preload,
+    **Locate**, remove, and a click on the file name to hear just that one. The card
+    stays visible and playable; `Esc` or **Done** closes it.
   - Removing a file takes it off the board; removing the last one deletes the bin.
     Merges, groups and removals are one `Ctrl+Z` step.
 
@@ -99,7 +101,7 @@ live in `config/` next to the executable.
 - **Master gain** in dB (`0` to `+12 dB`, default `0 dB`) applied to both
   outputs. Right-click the slider to reset it to `0.0 dB`. It can be hidden from the
   sidebar in Settings → Window.
-- **Per-file trim** — right-click a one-file card (or use the bin editor row) → **Set
+- **Per-file trim** — right-click a one-file card (or use the bin drawer row) → **Set
   gain…**: a slider and a numeric field from `-12` to `+12 dB` in 0.5 dB steps, applied
   when you press OK (Cancel, `Esc`, the X or a click outside changes nothing). It
   multiplies that file's own volume, so a loud file can sit under everything else without
@@ -116,7 +118,7 @@ live in `config/` next to the executable.
     (it then edits the default for the next hotkey bin).
   - `RAM budget` slider there sets the total the cache may use (16–512 MB, default 32).
   - The card's chip reads `RAM`, `ARMING` or `DISK` for the next pick; click it to open the
-    bin editor, where each file has its own preload toggle.
+    bin drawer, where each file has its own preload toggle.
   - Toolbar pill mirrors the active library: `RAM`, `DISK`, or `MIXED`.
   - Disk mode streams the file on each trigger and keeps nothing in RAM afterwards.
 - Themes are editable JSON files in `config/themes/` — one `<id>.json` per theme with
@@ -139,7 +141,7 @@ live in `config/` next to the executable.
   selection.
 - Missing files: a card shows how many of its files are missing and the tooltip names
   them; triggering a bin with no playable file logs an error and does nothing else.
-  **Locate** in the bin editor (or a one-file card's context menu) relinks it.
+  **Locate** in the bin drawer (or a one-file card's context menu) relinks it.
 - System tray. **Double-click the tray icon to show or hide SoundDeck**; right-click
   for Show/Hide, Stop all, Quit. Minimizing follows Settings → Window (taskbar by
   default; enable **Minimize to tray** to hide instead). **Close quits the app.**
@@ -190,7 +192,7 @@ another PC.
 - A file that is not a SoundDeck bundle, is damaged, or was written by a newer SoundDeck
   is refused with a message in the status bar — nothing is imported.
 - Importing never deletes or copies audio files. Files that are not on this PC show as
-  missing and can be relinked from their bin's editor.
+  missing and can be relinked from their bin's drawer.
 
 Monitor/Cable devices, volumes, the link switch and master gain stay in the board
 sidebar where you need them while performing. Each device dropdown ends with
@@ -209,7 +211,7 @@ dropdown first. There is no Save button; changes apply immediately.
 | `Ctrl+,` | Settings |
 | `Ctrl+Z` | Undo the last delete, member removal, merge or group |
 | `Ctrl+Q` | Quit |
-| `Esc` | Close popup / return from Settings / close the bin editor / clear search / clear selection / stop playback |
+| `Esc` | Close popup / return from Settings / close the bin drawer / clear search / clear selection / stop playback |
 | `Delete` | Remove the selected bins (one undoable batch) |
 | `Space` | Play the focused bin |
 | `F2` | Rename the selected bin (one selection only) |

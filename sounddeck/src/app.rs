@@ -656,8 +656,10 @@ enum Action {
     ClearHotkey(u64),
     /// Toggle every member of a bin (the context menu's RAM action).
     ToggleRam(u64),
-    /// Open the bin editor.
+    /// Open the bin drawer (chip, context menu).
     EditBin(u64),
+    /// The card's `N sounds` control: open or close its drawer.
+    ToggleBinDrawer(u64),
     /// Append new files to an existing bin (editor's Add sounds…).
     AddSoundsToBin(u64),
     /// Remove one member; the last one takes the bin with it.
@@ -759,8 +761,8 @@ pub struct App {
     renaming: Option<RenameState>,
     /// Open per-file trim dialog; its value is pending until OK.
     gaining: Option<GainState>,
-    /// The bin whose editor is open (its members are edited in place).
-    editing: Option<u64>,
+    /// The bin whose inline drawer is open (its members are edited in place).
+    open_bin: Option<u64>,
     deleting: Option<DeleteLibraryState>,
     /// A validated config bundle awaiting confirmation (A5).
     importing: Option<ImportState>,
@@ -983,7 +985,7 @@ impl App {
             stop_all,
             renaming: None,
             gaining: None,
-            editing: None,
+            open_bin: None,
             deleting: None,
             importing: None,
             confirm_reset: false,
@@ -1343,7 +1345,14 @@ impl App {
                 }
                 Action::ToggleRam(id) => self.toggle_bin_ram(id),
                 Action::EditBin(id) => {
-                    self.editing = Some(id);
+                    self.open_bin = Some(id);
+                }
+                Action::ToggleBinDrawer(id) => {
+                    self.open_bin = if self.open_bin == Some(id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
                 }
                 Action::AddSoundsToBin(id) => self.add_sounds_to_bin(id),
                 Action::RemoveMember { bin, member } => self.remove_member(bin, member),
@@ -1895,7 +1904,7 @@ impl App {
             self.undo = Some(Undo::DeleteBins {
                 bins: vec![(bin, bin_index)],
             });
-            self.editing = None;
+            self.open_bin = None;
             self.log(
                 StatusKind::Warning,
                 format!("Deleted \"{name}\" - its last sound was removed"),
@@ -2823,6 +2832,7 @@ impl App {
             .unwrap_or(0)
             + 1;
         self.selection.clear();
+        self.open_bin = None;
         self.undo = None;
         self.drag = None;
         self.search.clear();
@@ -4177,6 +4187,7 @@ impl App {
             });
 
         let mut board_view = Rect::NOTHING;
+        let mut drawer_rect = None;
         if self.bins.is_empty()
             || !self
                 .bins
@@ -4194,39 +4205,57 @@ impl App {
                     board_view = ui.clip_rect();
                     ui.set_width(ui.available_width());
                     match self.cfg.layout {
-                        SoundLayout::Grid => draw_grid(
-                            ui,
-                            &self.bins,
-                            &self.libraries,
-                            &scratch.filtered,
-                            &infos,
-                            &runtimes,
-                            &scratch.playing,
-                            allow_drag,
-                            capture_id,
-                            &self.selection,
-                            self.cfg.show_ram_state,
-                            &mut rects,
-                            &mut scratch.actions,
-                        ),
-                        SoundLayout::List => draw_list(
-                            ui,
-                            &self.bins,
-                            &self.libraries,
-                            &scratch.filtered,
-                            &infos,
-                            &runtimes,
-                            &scratch.playing,
-                            allow_drag,
-                            capture_id,
-                            &self.selection,
-                            self.cfg.show_ram_state,
-                            &mut rows,
-                            &mut scratch.actions,
-                        ),
+                        SoundLayout::Grid => {
+                            drawer_rect = draw_grid(
+                                ui,
+                                &self.bins,
+                                &self.libraries,
+                                &scratch.filtered,
+                                &infos,
+                                &runtimes,
+                                &scratch.playing,
+                                allow_drag,
+                                capture_id,
+                                &self.selection,
+                                self.cfg.show_ram_state,
+                                self.open_bin,
+                                &mut rects,
+                                &mut scratch.actions,
+                            )
+                        }
+                        SoundLayout::List => {
+                            drawer_rect = draw_list(
+                                ui,
+                                &self.bins,
+                                &self.libraries,
+                                &scratch.filtered,
+                                &infos,
+                                &runtimes,
+                                &scratch.playing,
+                                allow_drag,
+                                capture_id,
+                                &self.selection,
+                                self.cfg.show_ram_state,
+                                self.open_bin,
+                                &mut rows,
+                                &mut scratch.actions,
+                            )
+                        }
                     }
                     ui.add_space(10.0);
                 });
+        }
+
+        if let Some(open) = self.open_bin {
+            // A drawer whose card is hidden (tab switch, filter, delete) must
+            // not keep painting below an unrelated row.
+            let visible = scratch
+                .filtered
+                .iter()
+                .any(|&index| self.bins[index].id == open);
+            if !visible {
+                self.open_bin = None;
+            }
         }
 
         if !board_view.is_negative() {
@@ -4234,7 +4263,7 @@ impl App {
                 SoundLayout::Grid => &rects,
                 SoundLayout::List => &rows,
             };
-            self.marquee_input(ui, board_view, hit_rects);
+            self.marquee_input(ui, board_view, hit_rects, drawer_rect);
         }
         self.board_view = board_view;
 
@@ -4279,7 +4308,7 @@ impl App {
     ///
     /// A press that lands on a card or row is left alone, so click-to-play and
     /// drag-to-reorder are untouched. The hit test uses this frame's rects.
-    fn marquee_input(&mut self, ui: &Ui, view: Rect, rects: &[(u64, Rect)]) {
+    fn marquee_input(&mut self, ui: &Ui, view: Rect, rects: &[(u64, Rect)], drawer: Option<Rect>) {
         // A dialog owns the pointer: a marquee behind it would select the cards
         // the dialog covers.
         if self.modal_open() {
@@ -4291,7 +4320,8 @@ impl App {
         if self.marquee.is_none() {
             if let Some(position) = pointer {
                 let pressed = ctx.input(|input| input.pointer.primary_pressed());
-                let on_item = rects.iter().any(|(_, rect)| rect.contains(position));
+                let on_item = rects.iter().any(|(_, rect)| rect.contains(position))
+                    || drawer.map(|rect| rect.contains(position)).unwrap_or(false);
                 if pressed && view.contains(position) && !on_item {
                     self.marquee = Some(Marquee {
                         start: position,
@@ -5159,7 +5189,6 @@ impl App {
     fn modals(&mut self, ctx: &egui::Context) {
         self.capture_modal(ctx);
         self.rename_modal(ctx);
-        self.bin_editor_modal(ctx);
         self.gain_modal(ctx);
         self.delete_library_modal(ctx);
         self.import_modal(ctx);
@@ -6100,193 +6129,6 @@ impl App {
         }
     }
 
-    /// The bin editor (design §13): one row per member with its own level, trim,
-    /// preload flag and relink. Painting borrows the board immutably; every edit
-    /// is an `Action`, applied after the modal returns.
-    fn bin_editor_modal(&mut self, ctx: &egui::Context) {
-        let Some(bin_id) = self.editing else {
-            return;
-        };
-        let Some(bin) = self.bins.iter().find(|bin| bin.id == bin_id) else {
-            self.editing = None;
-            return;
-        };
-
-        let member_ids: Vec<u64> = bin.members.iter().map(|member| member.id).collect();
-        let infos = self.playback.info_map(&member_ids);
-        let runtime = self.bins_registry.runtime(bin_id).unwrap_or_default();
-        let mut close = false;
-        let mut actions: Vec<Action> = Vec::new();
-        let content = self.content_rect;
-        let title = bin.name.clone();
-
-        modal_shell(
-            ctx,
-            content,
-            Id::unique("bin_editor"),
-            600.0,
-            MODAL_MARGIN,
-            &mut close,
-            |ui, dismiss| {
-                modal_header(ui, &title, Id::unique("bin_editor_close"), dismiss);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let count = bin.members.len();
-                    ui.label(
-                        RichText::new(format!(
-                            "{count} sound{}",
-                            if count == 1 { "" } else { "s" }
-                        ))
-                        .size(11.5)
-                        .color(theme::muted()),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if accent_button(ui, "Done", Vec2::new(84.0, 28.0)).clicked() {
-                            *dismiss = true;
-                        }
-                        if ghost_button(ui, "Add sounds...", Vec2::new(124.0, 28.0)).clicked() {
-                            actions.push(Action::AddSoundsToBin(bin_id));
-                        }
-                    });
-                });
-                section_line(ui);
-                ui.add_space(2.0);
-
-                let row_height = 30.0;
-                let max_height = (content.height() - 200.0).max(120.0);
-                egui::ScrollArea::vertical()
-                    .max_height(max_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for member in &bin.members {
-                            let info = infos.get(&member.id).cloned().unwrap_or_default();
-                            let missing = is_missing(&info);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(ui.available_width(), row_height),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let name_width = (ui.available_width() - 400.0).max(90.0);
-                                    let name = ui.add_sized(
-                                        [name_width, row_height],
-                                        egui::Label::new(
-                                            RichText::new(&member.name).size(12.5).color(
-                                                if missing {
-                                                    theme::mix(theme::text(), theme::red(), 0.4)
-                                                } else {
-                                                    theme::text()
-                                                },
-                                            ),
-                                        )
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                    );
-                                    if name.clicked() {
-                                        actions.push(Action::AuditionMember(member.id));
-                                    }
-                                    name.on_hover_text(format!(
-                                        "{}\nClick to audition",
-                                        member.path_label
-                                    ));
-
-                                    let (bar, _) = ui.allocate_exact_size(
-                                        Vec2::new(140.0, 20.0),
-                                        Sense::hover(),
-                                    );
-                                    volume::bar(
-                                        ui,
-                                        bar,
-                                        ui.scope_id().with(("editor_vol", member.id)),
-                                        member.volume,
-                                        |value| actions.push(Action::Volume(member.id, value)),
-                                        true,
-                                    );
-
-                                    if ghost_button_at(
-                                        ui,
-                                        ui.scope_id().with(("editor_gain", member.id)),
-                                        &format_gain_db(member.gain_db),
-                                        Vec2::new(64.0, 24.0),
-                                        theme::muted(),
-                                    )
-                                    .on_hover_text("Set gain")
-                                    .clicked()
-                                    {
-                                        actions.push(Action::SetGain(member.id));
-                                    }
-
-                                    let ram_text = if member.ram { "RAM" } else { "DISK" };
-                                    let ram_color = if member.ram {
-                                        theme::purple()
-                                    } else {
-                                        theme::faint()
-                                    };
-                                    if ghost_button_at(
-                                        ui,
-                                        ui.scope_id().with(("editor_ram", member.id)),
-                                        ram_text,
-                                        Vec2::new(56.0, 24.0),
-                                        ram_color,
-                                    )
-                                    .on_hover_text("Preload this file with the next pick")
-                                    .clicked()
-                                    {
-                                        actions.push(Action::ToggleMemberRam {
-                                            bin: bin_id,
-                                            member: member.id,
-                                        });
-                                    }
-
-                                    if runtime.armed == Some(member.id) {
-                                        ui.label(
-                                            RichText::new("next").size(10.5).color(theme::accent()),
-                                        );
-                                    }
-
-                                    if missing
-                                        && ghost_button_at(
-                                            ui,
-                                            ui.scope_id().with(("editor_locate", member.id)),
-                                            "Locate",
-                                            Vec2::new(60.0, 24.0),
-                                            theme::amber(),
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.push(Action::Locate(member.id));
-                                    }
-
-                                    if ghost_button_at(
-                                        ui,
-                                        ui.scope_id().with(("editor_remove", member.id)),
-                                        "x",
-                                        Vec2::new(26.0, 24.0),
-                                        theme::red(),
-                                    )
-                                    .on_hover_text("Remove from the board")
-                                    .clicked()
-                                    {
-                                        actions.push(Action::RemoveMember {
-                                            bin: bin_id,
-                                            member: member.id,
-                                        });
-                                    }
-                                },
-                            );
-                        }
-                    });
-            },
-        );
-
-        self.handle_actions(&mut actions, ctx);
-        if close || !self.bins.iter().any(|bin| bin.id == bin_id) {
-            self.editing = None;
-        } else {
-            self.editing = Some(bin_id);
-        }
-    }
-
     /// The per-file trim dialog (FR-5.3.17). A value editor, not a live control:
     /// the slider and the numeric field only edit `GainState::db`, and OK is the
     /// one thing that reaches the file — Cancel, Esc, the header X and a backdrop
@@ -6685,7 +6527,6 @@ impl App {
         self.capture.is_some()
             || self.renaming.is_some()
             || self.gaining.is_some()
-            || self.editing.is_some()
             || self.deleting.is_some()
             || self.importing.is_some()
             || self.confirm_reset
@@ -6725,6 +6566,8 @@ impl App {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.show_settings {
                 self.close_settings(ctx);
+            } else if self.open_bin.is_some() {
+                self.open_bin = None;
             } else if self.drag.is_some() {
                 self.drag = None;
             } else if !self.search.is_empty() {
@@ -8413,6 +8256,177 @@ fn search_field_width(content: f32, pill: f32, gap: f32) -> f32 {
     (content - pill - gap).max(SEARCH_MIN_W)
 }
 
+/// One member row of the bin drawer: name (click auditions), level, trim,
+/// preload, armed marker, Locate and remove. Shared by every bin size.
+fn member_row(
+    ui: &mut Ui,
+    bin_id: u64,
+    member: &Sound,
+    info: &SoundInfo,
+    runtime: Option<&BinRuntime>,
+    actions: &mut Vec<Action>,
+) {
+    let row_height = 30.0;
+    let missing = is_missing(info);
+    let armed = runtime.and_then(|runtime| runtime.armed) == Some(member.id);
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), row_height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            // Reserve the fixed controls (bar, gain, RAM, remove) plus the
+            // optional "next"/Locate cells, so the name never pushes them out.
+            let name_width = (ui.available_width() - 424.0).max(70.0);
+            let name = ui.add_sized(
+                [name_width, row_height],
+                egui::Label::new(RichText::new(&member.name).size(12.5).color(if missing {
+                    theme::mix(theme::text(), theme::red(), 0.4)
+                } else {
+                    theme::text()
+                }))
+                .truncate()
+                .sense(Sense::click()),
+            );
+            if name.clicked() {
+                actions.push(Action::AuditionMember(member.id));
+            }
+            name.on_hover_text(format!("{}\nClick to audition", member.path_label));
+
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(140.0, 20.0), Sense::hover());
+            volume::bar(
+                ui,
+                bar,
+                ui.scope_id().with(("drawer_vol", member.id)),
+                member.volume,
+                |value| actions.push(Action::Volume(member.id, value)),
+                true,
+            );
+
+            if ghost_button_at(
+                ui,
+                ui.scope_id().with(("drawer_gain", member.id)),
+                &format_gain_db(member.gain_db),
+                Vec2::new(64.0, 24.0),
+                theme::muted(),
+            )
+            .on_hover_text("Set gain")
+            .clicked()
+            {
+                actions.push(Action::SetGain(member.id));
+            }
+
+            let ram_text = if member.ram { "RAM" } else { "DISK" };
+            let ram_color = if member.ram {
+                theme::purple()
+            } else {
+                theme::faint()
+            };
+            if ghost_button_at(
+                ui,
+                ui.scope_id().with(("drawer_ram", member.id)),
+                ram_text,
+                Vec2::new(56.0, 24.0),
+                ram_color,
+            )
+            .on_hover_text("Preload this file with the next pick")
+            .clicked()
+            {
+                actions.push(Action::ToggleMemberRam {
+                    bin: bin_id,
+                    member: member.id,
+                });
+            }
+
+            if armed {
+                ui.label(RichText::new("next").size(10.5).color(theme::accent()));
+            }
+
+            if missing
+                && ghost_button_at(
+                    ui,
+                    ui.scope_id().with(("drawer_locate", member.id)),
+                    "Locate",
+                    Vec2::new(60.0, 24.0),
+                    theme::amber(),
+                )
+                .clicked()
+            {
+                actions.push(Action::Locate(member.id));
+            }
+
+            if ghost_button_at(
+                ui,
+                ui.scope_id().with(("drawer_remove", member.id)),
+                "x",
+                Vec2::new(26.0, 24.0),
+                theme::red(),
+            )
+            .on_hover_text("Remove from the board")
+            .clicked()
+            {
+                actions.push(Action::RemoveMember {
+                    bin: bin_id,
+                    member: member.id,
+                });
+            }
+        },
+    );
+}
+
+/// The files of one bin, expanded under its card or row (design §13, revised):
+/// the card stays visible and playable, and there is no modal to move out of the
+/// way. The caller adds the gap below.
+fn bin_drawer(
+    ui: &mut Ui,
+    bin: &Bin,
+    runtime: Option<&BinRuntime>,
+    infos: &HashMap<u64, SoundInfo>,
+    actions: &mut Vec<Action>,
+) -> Rect {
+    let frame = egui::Frame::NONE
+        .fill(theme::panel())
+        .stroke(Stroke::new(1.0_f32, theme::border()))
+        .corner_radius(theme::RADIUS_LG)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let count = bin.members.len();
+                let buttons_w = 66.0 + 116.0 + 2.0 * ui.spacing().item_spacing.x + 8.0;
+                let title_w = (ui.available_width() - buttons_w).max(0.0);
+                ui.add_sized(
+                    [title_w, 26.0],
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} - {count} sound{}",
+                            bin.name,
+                            if count == 1 { "" } else { "s" }
+                        ))
+                        .font(theme::medium(15.0))
+                        .color(theme::text()),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ghost_button(ui, "Done", Vec2::new(66.0, 26.0)).clicked() {
+                        actions.push(Action::ToggleBinDrawer(bin.id));
+                    }
+                    if ghost_button(ui, "Add sounds...", Vec2::new(116.0, 26.0)).clicked() {
+                        actions.push(Action::AddSoundsToBin(bin.id));
+                    }
+                });
+            });
+            section_line(ui);
+            ui.add_space(2.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for member in &bin.members {
+                let info = infos.get(&member.id).cloned().unwrap_or_default();
+                member_row(ui, bin.id, member, &info, runtime, actions);
+            }
+        });
+    frame.response.rect
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_grid(
     ui: &mut Ui,
@@ -8426,12 +8440,14 @@ fn draw_grid(
     capture_id: Option<u64>,
     selection: &Selection,
     show_ram: bool,
+    open_bin: Option<u64>,
     rects: &mut Vec<(u64, Rect)>,
     actions: &mut Vec<Action>,
-) {
+) -> Option<Rect> {
     let spacing = GRID_GAP;
     let width = board_content_width(ui);
     let (columns, card_width) = grid_geometry(width);
+    let mut drawer_rect = None;
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -8456,6 +8472,7 @@ fn draw_grid(
                         selection.contains(bin.id),
                         selection.ids.len(),
                         show_ram,
+                        open_bin == Some(bin.id),
                         libraries,
                         ItemLayout::Grid,
                         actions,
@@ -8463,9 +8480,19 @@ fn draw_grid(
                     rects.push((bin.id, rect));
                 }
             });
+            if let Some(open) = open_bin {
+                if let Some(bin) = chunk
+                    .iter()
+                    .map(|&index| &bins[index])
+                    .find(|bin| bin.id == open)
+                {
+                    drawer_rect = Some(bin_drawer(ui, bin, runtimes.get(&bin.id), infos, actions));
+                }
+            }
             ui.add_space(spacing);
         }
     });
+    drawer_rect
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8481,9 +8508,11 @@ fn draw_list(
     capture_id: Option<u64>,
     selection: &Selection,
     show_ram: bool,
+    open_bin: Option<u64>,
     rects: &mut Vec<(u64, Rect)>,
     actions: &mut Vec<Action>,
-) {
+) -> Option<Rect> {
+    let mut drawer_rect = None;
     ui.horizontal_top(|ui| {
         let available = board_content_width(ui);
         let content_width = available.min(1100.0);
@@ -8508,15 +8537,20 @@ fn draw_list(
                     selection.contains(bin.id),
                     selection.ids.len(),
                     show_ram,
+                    open_bin == Some(bin.id),
                     libraries,
                     ItemLayout::List,
                     actions,
                 );
                 rects.push((bin.id, rect));
+                if open_bin == Some(bin.id) {
+                    drawer_rect = Some(bin_drawer(ui, bin, runtimes.get(&bin.id), infos, actions));
+                }
                 ui.add_space(6.0);
             }
         });
     });
+    drawer_rect
 }
 
 /// How far a window-centred modal must move so it lands on `content`'s centre.
@@ -9091,6 +9125,7 @@ fn bin_item(
     selected: bool,
     selected_count: usize,
     show_ram: bool,
+    drawer_open: bool,
     libraries: &[Library],
     layout: ItemLayout,
     actions: &mut Vec<Action>,
@@ -9260,8 +9295,8 @@ fn bin_item(
             );
         } else {
             // Volume is per file, so a multi-file card has no single value to
-            // show: the row states the count, the last pick for a moment, or the
-            // missing count.
+            // show: the row is the drawer's control, naming the count (or the
+            // last pick for a moment) and expanding the files in place.
             let label = bin_summary(
                 bin,
                 runtime.and_then(|runtime| runtime.last_played),
@@ -9269,19 +9304,52 @@ fn bin_item(
                 playing,
                 Instant::now(),
             );
-            let font = theme::ui_font(if geometry.volume_compact { 12.0 } else { 12.5 });
-            let label = theme::truncate(&painter, &label, font.clone(), area.width());
-            painter.text(
-                area.left_center(),
-                Align2::LEFT_CENTER,
-                label,
-                font,
-                if missing_count > 0 {
-                    theme::amber()
-                } else {
-                    theme::muted()
-                },
+            let control = ui.interact(
+                area,
+                ui.scope_id().with(("bin_drawer", bin.id)),
+                Sense::click(),
             );
+            let hover = control.hovered();
+            let color = if hover {
+                theme::accent()
+            } else if missing_count > 0 {
+                theme::amber()
+            } else {
+                theme::muted()
+            };
+            let font = theme::ui_font(if geometry.volume_compact { 12.0 } else { 12.5 });
+            let label = theme::truncate(
+                &painter,
+                &label,
+                font.clone(),
+                (area.width() - 16.0).max(0.0),
+            );
+            painter.text(area.left_center(), Align2::LEFT_CENTER, label, font, color);
+            let cx = area.right() - 8.0;
+            let cy = area.center().y;
+            let dir = if drawer_open { -1.0 } else { 1.0 };
+            let stroke = Stroke::new(1.4_f32, color);
+            painter.line_segment(
+                [
+                    Pos2::new(cx - 3.0, cy - 2.0 * dir),
+                    Pos2::new(cx, cy + 2.0 * dir),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(cx, cy + 2.0 * dir),
+                    Pos2::new(cx + 3.0, cy - 2.0 * dir),
+                ],
+                stroke,
+            );
+            let clicked = control.clicked();
+            control
+                .on_hover_text("Show the files in this bin")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if clicked {
+                actions.push(Action::ToggleBinDrawer(bin.id));
+            }
         }
     }
 

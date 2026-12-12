@@ -41,11 +41,13 @@ RAM switch edits the default and is never disabled, verdicts survive a tab round
 (sync_retain), stream buffer is 65 KB, hotkey conflicts follow tab order (never "newest
 wins"), second launch posts through the hotkey service, legacy read errors are reported,
 block drops on themselves are no-ops, save deadline capped` · `2026-12-12 — 0.7.0 bins:
-schema v3 + version-aware parse, `playback/bins` pick/arm registry, bin board + editor,
+schema v3 + version-aware parse, `playback/bins` pick/arm registry, bin board + drawer,
 merge/group/drag, undo enum, lookahead preload` · `2026-12-12 — UI bug-fix pass: topmost-only Esc
 and popup backdrop guard, container card menu, truncation everywhere, scrollbar gutter,
-hairline snapping, drop-outside cancel, hotkey foreground guard` · `Details live in git
-history.`
+hairline snapping, drop-outside cancel, hotkey foreground guard` · `2026-12-12 — bin
+drawer: the `N sounds` control (and chip / Edit bin…) opens an inline drawer under the
+card, sharing one `member_row`; the modal editor is gone and `Esc` closes the drawer` ·
+`Details live in git history.`
 
 ## 1. Repository layout
 
@@ -387,9 +389,11 @@ meter → Settings button), toolbar (search, RAM
 pill), grid/list of the active library. Cards and rows are **bins**: name, hotkey pill,
 RAM/ARMING/DISK chip, missing count, and either the log-curve volume bar (one-file bin)
 or `N sounds` (multi-file bin); a multi-file card shows `now: <file>` while a pick sounds
-and ~2 s after, and the progress line appears once the duration is known. The chip and
-**Edit bin…** open the bin editor (one row per member: name click auditions, volume,
-gain, preload, armed marker, Locate, remove); a one-file card keeps its direct
+and ~2 s after, and the progress line appears once the duration is known. The `N sounds`
+control, the chip and **Edit bin…** open an **inline drawer** under the row (one drawer at
+a time; `Esc` closes it): one row per member with name click auditions, volume, gain,
+preload, armed marker, Locate and remove. The drawer is not a modal — the card stays
+playable and board shortcuts stay live. A one-file card keeps its direct
 context-menu shortcuts (Set gain, Locate, Show in Explorer). The toolbar and the grid both size from `board_content_width(ui)` (available
 width minus the floating scroll-bar gutter), so the RAM pill and the last column share a
 right edge at any window width. Selection lives in `Selection { ids, anchor }`: a plain
