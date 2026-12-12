@@ -246,8 +246,12 @@ sound's `volume` and `gain_db` and fixes ids and empty names.
   the target), the tmp is copied to a `<file>.staged` sidecar and *that* is renamed in:
   the live file is never opened for writing, so a failed save cannot truncate it.
 - UTF-8 **without BOM** on write; a leading BOM is tolerated on read.
-- Startup recovery order: main → `.tmp` → `.bak`; a bad file becomes `.corrupt`.
-- Remaining `.tmp` files are swept after load.
+- Startup recovery order: main → `.tmp` → `.bak`; a bad file becomes `.corrupt` (numbered
+  snapshots). If no snapshot name is free or the rename fails, the unreadable main is left
+  in place and the `.bak` is loaded without writing over it.
+- Only the two known `<settings|libraries>.json.tmp` sidecars are swept after load; other
+  user `.tmp` files in `config/` are left alone. The sweep's inspection read is capped at
+  8 MiB and an over-cap temp is kept; loading the app's own config is uncapped.
 - Saves are debounced (~700 ms). Fingerprints (`last_settings_json`,
   `last_libraries_json`) prevent a slider move from rewriting the library file.
 

@@ -910,6 +910,7 @@ mod win {
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
+    use windows::Win32::System::Com::CoUninitialize;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
         GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -922,15 +923,16 @@ mod win {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetForegroundWindow,
-        GetMessageW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindow, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
-        TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HMENU,
-        IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-        WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+        DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, LoadIconW, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
+        SetWindowsHookExW, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
+        CREATESTRUCTW, GWLP_USERDATA, HHOOK, HMENU, IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_SEPARATOR,
+        MF_STRING, MSG, SW_RESTORE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WNDCLASSW,
     };
 
     pub const WAKE_MSG: u32 = WM_APP + 2;
@@ -944,6 +946,13 @@ mod win {
     const MENU_SHOW: usize = 1;
     const MENU_STOP: usize = 2;
     const MENU_QUIT: usize = 3;
+
+    /// Class name of the service thread's hidden window. `run` registers it and
+    /// `hidden_window` looks it up again from another process, so the name is
+    /// defined once here.
+    fn hidden_class() -> PCWSTR {
+        w!("SoundDeckHiddenWindow")
+    }
 
     struct HookShared {
         bindings: Vec<(Hotkey, u64)>,
@@ -1014,7 +1023,7 @@ mod win {
         let _thread_id_guard = ThreadIdGuard(thread_id.clone());
         unsafe {
             let hinstance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
-            let class_name = w!("SoundDeckHiddenWindow");
+            let class_name = hidden_class();
 
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),
@@ -1083,9 +1092,18 @@ mod win {
                 Ok(hwnd) => hwnd,
                 Err(err) => {
                     drop(Box::from_raw(state_ptr));
+                    // `WM_DESTROY` (the other `DestroyIcon` site) never runs when
+                    // the window was never created, so the tray icon has to be
+                    // released here instead of leaking with the thread.
+                    if owns_icon && !hicon.is_invalid() {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+                    }
                     let _ = tx.send(ServiceEvent::Fatal(format!(
                         "Could not create background window: {err}"
                     )));
+                    // No repaint here on purpose: `ctx` was moved into the state
+                    // box this path just freed. The idle tick still drains the
+                    // event within a second, so the notice is not lost.
                     return;
                 }
             };
@@ -1456,6 +1474,34 @@ mod win {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     }
 
+    /// True when `hwnd`'s owning process runs the image at `exe`.
+    ///
+    /// Window *names* are not unique across processes, so every lookup in this
+    /// module has to prove which process it found before touching the window —
+    /// two portable copies may run side by side. Compared case-insensitively,
+    /// the way Windows compares paths.
+    unsafe fn window_exe_matches(hwnd: HWND, exe: &str) -> bool {
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buffer = [0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        if !ok {
+            return false;
+        }
+        String::from_utf16_lossy(&buffer[..size as usize]).eq_ignore_ascii_case(exe)
+    }
+
     /// Find the main window that belongs to this executable.
     unsafe fn main_window() -> HWND {
         struct Search {
@@ -1473,27 +1519,8 @@ mod win {
             if !title_matches(&String::from_utf16_lossy(&title[..len as usize])) {
                 return BOOL(1);
             }
-            let mut pid = 0u32;
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return BOOL(1);
-            };
-            let mut buffer = [0u16; 1024];
-            let mut size = buffer.len() as u32;
-            let ok = QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_WIN32,
-                PWSTR(buffer.as_mut_ptr()),
-                &mut size,
-            )
-            .is_ok();
-            let _ = CloseHandle(process);
-            if !ok {
-                return BOOL(1);
-            }
-            let path = String::from_utf16_lossy(&buffer[..size as usize]);
             if let Some(exe) = &search.exe {
-                if path.eq_ignore_ascii_case(exe) {
+                if window_exe_matches(hwnd, exe) {
                     search.found = hwnd;
                     return BOOL(0);
                 }
@@ -1528,11 +1555,43 @@ mod win {
     /// Posting instead of only restoring the HWND lets the owner clear its own
     /// hidden state (painting, taskbar tab, focus), which another process
     /// cannot touch.
+    ///
+    /// The target is the **hidden service window**, not `main_window()`:
+    /// `SHOW_MSG` is handled only in that window's `wndproc`, and `main_window()`
+    /// matches the eframe window's title by design, so it can never return the
+    /// hidden window (see `hidden_window`). No owned hidden window means the
+    /// running instance is still starting up (or this is the only instance):
+    /// there is nothing to ask, so this does nothing.
     pub unsafe fn request_show() {
-        let hwnd = main_window();
+        let hwnd = hidden_window();
         if !hwnd.is_invalid() {
             let _ = PostMessageW(Some(hwnd), SHOW_MSG, WPARAM(0), LPARAM(0));
         }
+    }
+
+    /// This executable's hidden service window, if its service thread is up.
+    ///
+    /// `main_window()` cannot find it: the hidden window's title is plain
+    /// `"SoundDeck"` (`title_matches` requires the `model::WINDOW_TITLE`
+    /// prefix), and only the hidden window's `wndproc` handles `SHOW_MSG`.
+    ///
+    /// `FindWindowW` returns the first window of that class on the desktop
+    /// whatever process owns it, so a second portable copy could shadow ours.
+    /// Walking the class list with `FindWindowExW` and checking every candidate
+    /// through `window_exe_matches` picks the one window this process owns.
+    unsafe fn hidden_window() -> HWND {
+        let Ok(exe) = std::env::current_exe() else {
+            return HWND::default();
+        };
+        let exe = exe.to_string_lossy();
+        let mut after = HWND::default();
+        while let Ok(hwnd) = FindWindowExW(None, Some(after), hidden_class(), PCWSTR::null()) {
+            if window_exe_matches(hwnd, &exe) {
+                return hwnd;
+            }
+            after = hwnd;
+        }
+        HWND::default()
     }
 
     /// Cached handle of this executable's main window. The window lives for the
@@ -1572,9 +1631,13 @@ mod win {
         if hwnd.is_invalid() {
             return;
         }
-        // The UI thread may already be initialised under another model; that is
-        // fine, the failure is expected and harmless here.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // This runs on the UI thread, which winit already initialised for COM, so
+        // the call usually answers `S_FALSE`. Both `S_OK` and `S_FALSE` count as a
+        // successful init and increment the per-thread reference count, so both
+        // must be balanced by `CoUninitialize` — one guard covers every return
+        // below. (The mixer's `ComGuard` in `audio/wasapi.rs` balances only
+        // `S_OK` because that thread owns its own apartment.)
+        let _com = ComBalance(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let Ok(list) =
             CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
         else {
@@ -1585,6 +1648,18 @@ mod win {
             let _ = list.AddTab(hwnd);
         } else {
             let _ = list.DeleteTab(hwnd);
+        }
+    }
+
+    /// Balances one successful `CoInitializeEx` (`S_OK` *or* `S_FALSE`) on the
+    /// calling thread when it drops.
+    struct ComBalance(bool);
+
+    impl Drop for ComBalance {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
         }
     }
 

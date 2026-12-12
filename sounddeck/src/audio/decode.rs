@@ -57,6 +57,13 @@ pub fn decode_file_bounded(
     }
     reader.flush(&mut samples);
 
+    // `flush` appends the resampler's interpolation tail after the loop's last
+    // check, so re-check here: a file that lands just under the cap must not
+    // overshoot it by that tail.
+    if samples.len().saturating_mul(SAMPLE_BYTES) > max_bytes {
+        return Err(BoundedDecodeError::TooBig);
+    }
+
     if samples.is_empty() {
         return Err(BoundedDecodeError::Failed(anyhow::anyhow!(
             "Decoded audio is empty"
@@ -93,7 +100,10 @@ mod tests {
     use std::fs;
 
     fn write_wav(path: &Path, seconds: f32) {
-        let rate = 48_000u32;
+        write_wav_at(path, seconds, 48_000);
+    }
+
+    fn write_wav_at(path: &Path, seconds: f32, rate: u32) {
         let frames = (rate as f32 * seconds) as u32;
         let mut data = Vec::new();
         for _ in 0..frames {
@@ -185,5 +195,31 @@ mod tests {
             decode_file_bounded(Path::new("Z:\\nope.wav"), 1_000_000),
             Err(BoundedDecodeError::Failed(_))
         ));
+    }
+
+    #[test]
+    fn a_resampler_tail_should_not_cross_the_byte_cap() {
+        let dir = temp_dir("tail");
+        let path = dir.join("tone-44k.wav");
+        // 44.1 kHz is the case with a flush tail: 48 kHz stereo passes through.
+        write_wav_at(&path, 0.5, 44_100);
+
+        // Confirm the tail exists, so this test really exercises the post-flush
+        // check rather than the in-loop one.
+        let mut reader = PcmReader::open(&path).unwrap();
+        let mut pre_flush = Vec::new();
+        while reader.next_block(&mut pre_flush).unwrap() {}
+        let before = pre_flush.len();
+        reader.flush(&mut pre_flush);
+        assert!(pre_flush.len() > before, "44.1 kHz leaves a flush tail");
+
+        let exact = pre_flush.len() * SAMPLE_BYTES;
+        // One sample under the true size: the packet loop cannot see the tail,
+        // so only the check after `flush` can reject this.
+        assert!(matches!(
+            decode_file_bounded(&path, exact - SAMPLE_BYTES),
+            Err(BoundedDecodeError::TooBig)
+        ));
+        let _ = fs::remove_dir_all(dir);
     }
 }

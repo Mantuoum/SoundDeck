@@ -35,8 +35,9 @@ pub enum BundleError {
     Parse(String),
     /// A JSON document from something else (`app` missing or different).
     Foreign,
-    /// Written by a newer SoundDeck.
-    Newer(u32),
+    /// Written by a newer SoundDeck. The stamp is the raw JSON number: truncating
+    /// it to `u32` would report a version the file does not claim.
+    Newer(u64),
     /// A referenced sound file would climb out of the app folder.
     EscapingPath(String),
 }
@@ -123,7 +124,7 @@ pub fn parse(text: &str) -> Result<Bundle, BundleError> {
         ));
     }
     if version > BUNDLE_VERSION as u64 {
-        return Err(BundleError::Newer(version as u32));
+        return Err(BundleError::Newer(version));
     }
 
     let settings_value = document
@@ -138,7 +139,11 @@ pub fn parse(text: &str) -> Result<Bundle, BundleError> {
     let mut libraries = parse_libraries_value(libraries_value).map_err(BundleError::Parse)?;
 
     // Same normalization as a config load: a bundle is not trusted more than a
-    // hand-edited file.
+    // hand-edited file. The duplicate sweep's warnings have no channel here:
+    // `Bundle` is the payload app.rs destructures exhaustively, so a `warnings`
+    // member would change the shape app.rs depends on for one log line. The
+    // sweep itself still runs — an import can never put one file on the board
+    // twice — it is only the report that is lost.
     settings.normalize();
     let _ = libraries.normalize();
     fix_active_library(&mut settings, &libraries.libraries);
@@ -308,11 +313,26 @@ mod tests {
         );
         assert_eq!(
             parse(&newer).err(),
-            Some(BundleError::Newer(BUNDLE_VERSION + 1))
+            Some(BundleError::Newer(BUNDLE_VERSION as u64 + 1))
         );
-        assert!(BundleError::Newer(BUNDLE_VERSION + 1)
+        assert!(BundleError::Newer(BUNDLE_VERSION as u64 + 1)
             .message()
             .contains(&(BUNDLE_VERSION + 1).to_string()));
+    }
+
+    /// The stamp is a JSON number of any width: truncating it to `u32` reported
+    /// `1` for `4294967297`, which is the wrong version in the user's message.
+    #[test]
+    fn a_newer_bundle_should_report_the_whole_stamp() {
+        let huge = u32::MAX as u64 + 2;
+        let text = format!(
+            "{{\"app\": \"sounddeck\", \"bundle\": {huge}, \"settings\": {{}}, \
+              \"libraries\": {{\"libraries\": []}}}}"
+        );
+        assert_eq!(parse(&text).err(), Some(BundleError::Newer(huge)));
+        assert!(BundleError::Newer(huge)
+            .message()
+            .contains(&huge.to_string()));
     }
 
     #[test]

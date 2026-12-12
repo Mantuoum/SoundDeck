@@ -55,9 +55,6 @@ use crate::audio::stream;
 
 use policy::{Caps, Refusal, Route, Usage};
 
-/// `skip` value meaning "no sound is being admitted": excludes nothing.
-const NO_SKIP: u64 = u64::MAX;
-
 struct Playable {
     path: PathBuf,
     /// Held for as long as the sound is on the board; denies delete and rename.
@@ -68,6 +65,11 @@ struct Playable {
     samples: Option<Arc<Vec<f32>>>,
     loading: bool,
     pending_play: bool,
+    /// Set when a trigger that is waiting for this decode does not own the next
+    /// arm. The landing still plays that trigger once — through the bounded
+    /// stream path — and drops the decoded buffer, so no resident `Arc` outlives
+    /// the arm that was supposed to hold it.
+    release_after_load: bool,
     error: Option<String>,
     missing: bool,
     /// Set when the cache refused this sound; it streams instead of retrying.
@@ -93,6 +95,7 @@ impl Playable {
             samples: None,
             loading: false,
             pending_play: false,
+            release_after_load: false,
             error: None,
             missing: false,
             refused: None,
@@ -132,6 +135,7 @@ impl Playable {
         self.error = None;
         self.loading = false;
         self.pending_play = false;
+        self.release_after_load = false;
         self.refused = None;
         self.duration = None;
         self.probe_pending = false;
@@ -267,7 +271,7 @@ impl Playback {
             let Ok(state) = self.state.lock() else {
                 return;
             };
-            let usage = usage_of(&state, NO_SKIP);
+            let usage = usage_of(&state, None);
             if usage.bytes <= caps.total_bytes && usage.sounds <= caps.max_sounds {
                 return;
             }
@@ -433,6 +437,10 @@ impl Playback {
             };
             let was_retained = entry.retain;
             entry.retain = retain;
+            // Any retain decision (a user toggle, a tab-switch re-assert) belongs
+            // to the attempt this entry is about to run, not to a trigger that
+            // set the play-only flag on an earlier decode.
+            entry.release_after_load = false;
             if retain {
                 if fresh_attempt && !was_retained {
                     entry.refused = None;
@@ -476,6 +484,35 @@ impl Playback {
             }
         }
         self.send_job(job);
+    }
+
+    /// Marks a decode that is in flight as play-only.
+    ///
+    /// Returns `true` when the entry exists and is still decoding, so the caller
+    /// must **not** disarm it: that would cancel the pending play the trigger just
+    /// deferred. On landing the loader keeps nothing — the decoded buffer is
+    /// dropped, `samples` stays empty and the deferred trigger plays through the
+    /// bounded stream channel — because no `BinState.armed` slot owns the result
+    /// (the arm has already rolled to the next member). Nothing is admitted or
+    /// evicted, and no `Loaded`/`Refused` verdict is recorded.
+    ///
+    /// One lock for the check-and-set, so the loader cannot settle the job between
+    /// "is it loading?" and "mark it", which would otherwise strand a resident
+    /// buffer with `retain = true` but no owner.
+    pub fn release_after_load(&self, id: u64) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = state.get_mut(&id) else {
+            return false;
+        };
+        if entry.loading {
+            entry.release_after_load = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Load a retained sound if it is not already resident.
@@ -526,6 +563,7 @@ impl Playback {
             // A reload is a fresh attempt; a trigger that was waiting for the
             // previous attempt must not fire on this one.
             entry.pending_play = false;
+            entry.release_after_load = false;
             entry.generation += 1;
             entry.loading = true;
             entry.missing = !entry.path.is_file();
@@ -665,7 +703,7 @@ impl Playback {
     /// Current cache usage, for diagnostics and the settings screen.
     pub fn cache_usage(&self) -> Usage {
         match self.state.lock() {
-            Ok(state) => usage_of(&state, NO_SKIP),
+            Ok(state) => usage_of(&state, None),
             Err(_) => Usage::default(),
         }
     }
@@ -755,10 +793,14 @@ fn missing_message(path: &Path) -> String {
 }
 
 /// Total resident audio, excluding `skip` (the sound being admitted).
-fn usage_of(state: &HashMap<u64, Playable>, skip: u64) -> Usage {
+///
+/// `skip` is `Option` because every `u64` is a legal member id (a hand-edited or
+/// imported sound can be `u64::MAX`): a sentinel value would silently drop that
+/// sound from the byte and sound accounting.
+fn usage_of(state: &HashMap<u64, Playable>, skip: Option<u64>) -> Usage {
     let mut usage = Usage::default();
     for (id, entry) in state {
-        if *id == skip || entry.samples.is_none() {
+        if Some(*id) == skip || entry.samples.is_none() {
             continue;
         }
         usage.bytes = usage.bytes.saturating_add(entry.bytes());
@@ -792,6 +834,15 @@ fn playback_snapshot(
 /// Running totals only, so the pass is O(candidates) instead of re-summing the
 /// whole cache per victim. Returns every non-playing candidate when even that is
 /// not enough; the caller then refuses on the fresh numbers.
+///
+/// The second element is the **blocking** reason when the pass cannot be paid
+/// for at all: an initial refusal that is not `evictable`, or a cap that shedding
+/// buffers exposed (the process ceiling is measured once per pass, a per-sound
+/// bound ignores the cache). Reporting it here, instead of letting the caller
+/// re-admit the *original* usage, is what makes the verdict describe the real
+/// blocker — a `SoundCap` refusal would otherwise be reported for a pass the
+/// ceiling actually blocks, and stored as an evictable verdict that survives a
+/// tab round trip (FR-5.3.11).
 fn plan_evictions(
     usage: Usage,
     candidates: &[(Instant, u64, usize)],
@@ -799,10 +850,10 @@ fn plan_evictions(
     process: Option<usize>,
     caps: &Caps,
     is_playing: impl Fn(u64) -> bool,
-) -> Vec<u64> {
+) -> (Vec<u64>, Option<Refusal>) {
     match policy::admit(usage, need, process, caps) {
-        Ok(()) => return Vec::new(),
-        Err(reason) if !reason.evictable() => return Vec::new(),
+        Ok(()) => return (Vec::new(), None),
+        Err(reason) if !reason.evictable() => return (Vec::new(), Some(reason)),
         Err(_) => {}
     }
     let mut bytes = usage.bytes;
@@ -815,11 +866,17 @@ fn plan_evictions(
         victims.push(id);
         bytes = bytes.saturating_sub(size);
         sounds = sounds.saturating_sub(1);
-        if policy::admit(Usage { bytes, sounds }, need, process, caps).is_ok() {
-            break;
+        match policy::admit(Usage { bytes, sounds }, need, process, caps) {
+            Ok(()) => return (victims, None),
+            // The first refusal was a cache cap we could pay for, but shedding
+            // buffers has exposed a cap eviction cannot move. Nothing more to
+            // free: drop the whole plan so a sound that cannot fit never empties
+            // the cache for nothing, and report the reason that actually blocks.
+            Err(reason) if !reason.evictable() => return (Vec::new(), Some(reason)),
+            Err(_) => {}
         }
     }
-    victims
+    (victims, None)
 }
 
 /// Decides, in one place, how an admission result maps to a pass outcome.
@@ -857,11 +914,41 @@ fn abandon_job(
     }
     entry.loading = false;
     entry.pending_play = false;
+    entry.release_after_load = false;
     let _ = events.send(PlaybackEvent::Failed {
         id,
         message: "preloading stopped early; it plays from disk".into(),
         missing: false,
     });
+}
+
+/// Reads and clears a play-only marker for a finished decode.
+///
+/// Returns `true` only when the entry still belongs to `generation` **and** a
+/// trigger set the marker while the decode was in flight. The marker is cleared
+/// either way so a stale one cannot turn a later legitimate arm into a play-only
+/// decode. Poison-tolerant like [`abandon_job`]: this runs at landing, where a
+/// poisoned state still holds a valid flag worth clearing.
+///
+/// The answer is a snapshot: [`Playback::apply_retain`] clears the same marker,
+/// so a retain decision that lands after this call is not seen by it. The landing
+/// then keeps nothing and the arm re-fills on the next `sync_retain`.
+fn take_release_after_load(
+    state: &Mutex<HashMap<u64, Playable>>,
+    id: u64,
+    generation: u64,
+) -> bool {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = state.get_mut(&id) else {
+        return false;
+    };
+    if entry.generation != generation || !entry.release_after_load {
+        return false;
+    }
+    entry.release_after_load = false;
+    true
 }
 
 /// Frees cached buffers until `need` more bytes fit, then reports whether they
@@ -872,9 +959,10 @@ fn abandon_job(
 /// decode). [`policy::admit`] adds `need` to it, so a figure taken after the
 /// decode would count the incoming buffer twice and refuse a sound that fits.
 ///
-/// How many buffers to drop — including "none, this cannot be fixed" — is
-/// [`plan_evictions`]'s decision; this function only collects the candidates,
-/// applies the victims and re-checks on fresh numbers.
+/// How many buffers to drop — including "none, this cannot be fixed" — and which
+/// refusal to report when nothing can be dropped are [`plan_evictions`]'s decision;
+/// this function only collects the candidates, applies the victims and re-checks on
+/// fresh numbers.
 ///
 /// The engine is asked **outside** the state lock (§4.2 lock order): collect the
 /// candidates, ask which of them are playing, then apply the eviction under a
@@ -884,7 +972,7 @@ fn evict_to_fit(
     state: &Mutex<HashMap<u64, Playable>>,
     engine: &Engine,
     need: usize,
-    skip: u64,
+    skip: Option<u64>,
     process: Option<usize>,
     caps: &Caps,
 ) -> Admission {
@@ -898,17 +986,23 @@ fn evict_to_fit(
         }
         let mut candidates: Vec<(Instant, u64, usize)> = state
             .iter()
-            .filter(|(id, entry)| **id != skip && entry.samples.is_some())
+            .filter(|(id, entry)| Some(**id) != skip && entry.samples.is_some())
             .map(|(id, entry)| (entry.last_used, *id, entry.bytes()))
             .collect();
         candidates.sort_by_key(|(last_used, _, _)| *last_used);
         (usage, candidates)
     };
 
-    let victims = plan_evictions(usage, &candidates, need, process, caps, |id| {
+    let (victims, blocking) = plan_evictions(usage, &candidates, need, process, caps, |id| {
         engine.is_playing_sound(id)
     });
     if victims.is_empty() {
+        // A blocked pass reports the reason the plan found; only a pass that
+        // could technically be paid for but ran out of candidates falls back to
+        // re-admitting the original numbers.
+        if let Some(reason) = blocking {
+            return Admission::Refused(reason);
+        }
         return verdict(policy::admit(usage, need, process, caps));
     }
 
@@ -933,11 +1027,13 @@ fn loader_loop(
     caps: Arc<Mutex<Caps>>,
 ) {
     while let Ok(job) = jobs.recv() {
-        // Snapshot under the lock, then do file I/O unlocked.
+        // Snapshot under the lock, then do file I/O unlocked. The recovery lock
+        // idiom keeps a poisoned entry from leaving `loading`/`pending_play`
+        // stuck for the rest of the session.
         let snapshot = {
-            let Ok(state) = state.lock() else {
-                continue;
-            };
+            let state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.get(&job.id).and_then(|entry| {
                 if entry.generation != job.generation {
                     return None;
@@ -980,15 +1076,33 @@ fn loader_loop(
                 match decoded {
                     Ok(audio) => {
                         let bytes = audio.samples.len() * policy::SAMPLE_BYTES;
-                        let (keep, refusal) =
-                            match evict_to_fit(&state, &engine, bytes, job.id, process, &caps) {
+                        // A trigger that is waiting for this decode but no longer
+                        // owns the next arm marks it play-only: the buffer is not
+                        // admitted, no eviction is spent on it, and no verdict is
+                        // recorded. The trigger still fires when the decode lands
+                        // (FR-5.3.21), but it plays through the bounded stream
+                        // channel — a whole file is never decoded just to be
+                        // played once (FR-5.3.12, NFR-8.2.8).
+                        let play_only = take_release_after_load(&state, job.id, job.generation);
+                        let (keep, refusal) = if play_only {
+                            (false, None)
+                        } else {
+                            match evict_to_fit(&state, &engine, bytes, Some(job.id), process, &caps)
+                            {
                                 Admission::Admitted => (true, None),
                                 Admission::Refused(reason) => (false, Some(reason)),
                                 Admission::Unavailable => {
                                     abandon_job(&state, &events, job.id, job.generation);
                                     continue;
                                 }
-                            };
+                            }
+                        };
+                        // One stat per successful decode, taken on this thread and
+                        // **outside** the settle lock: on a dead share it can block
+                        // for the OS I/O timeout, and holding `state` across that
+                        // would stall every hotkey trigger (SPEC NFR-8.3.1 lists the
+                        // known synchronous gaps).
+                        let file_present = path.is_file();
                         let pending;
                         let mut completed = None;
                         {
@@ -1013,11 +1127,29 @@ fn loader_loop(
                                 continue;
                             }
                             entry.loading = false;
-                            entry.error = None;
-                            entry.missing = false;
+                            // A `mark_missing` set during the decode (a volume or
+                            // share that vanished mid-read) is not undone just
+                            // because the buffered attempt finished: only a file
+                            // that is actually back clears the verdict. The stat
+                            // was taken above, outside this lock.
+                            if file_present {
+                                entry.error = None;
+                                entry.missing = false;
+                            }
                             entry.duration = Some(audio.duration_secs);
                             pending = std::mem::take(&mut entry.pending_play);
-                            if keep {
+                            if play_only {
+                                // Keep nothing: no `BinState.armed` slot owns this
+                                // decode, so a resident `Arc` here would outlive
+                                // every disarm. The deferred trigger plays from the
+                                // stream below; `audio` is dropped at the end of
+                                // this arm (the in-flight decode itself is never
+                                // cancelled by that press).
+                                entry.retain = false;
+                                entry.samples = None;
+                                entry.release_after_load = false;
+                                entry.refused = None;
+                            } else if keep {
                                 entry.samples = Some(audio.samples.clone());
                                 entry.refused = None;
                                 // LRU must follow usage, not registration order.
@@ -1048,15 +1180,32 @@ fn loader_loop(
                             };
                             match samples {
                                 Some(samples) => engine.play(job.id, samples, gain),
+                                // No resident buffer (play-only, or a sound that
+                                // landed without admission): play through the
+                                // bounded channel. The freshly decoded `audio` is
+                                // dropped as this arm ends, so a one-shot trigger
+                                // never turns into a whole-file buffer for the
+                                // voice's duration (FR-5.3.12, NFR-8.2.8). The
+                                // decode just measured the length, so progress is
+                                // known even when the pre-decode probe failed.
                                 None => start_stream_from(
-                                    &engine, &events, &state, job.id, &path, gain, duration,
+                                    &engine,
+                                    &events,
+                                    &state,
+                                    job.id,
+                                    &path,
+                                    gain,
+                                    duration.or(Some(audio.duration_secs)),
                                 ),
                             }
                         }
                     }
                     Err(BoundedDecodeError::TooBig) => {
-                        // The exact decode crossed the per-sound bound, so this
-                        // sound can never be resident. Report once, then stream.
+                        // The exact decode crossed the per-sound byte bound, so
+                        // this sound can never be resident. That is a size refusal,
+                        // not a duration one (the duration pre-filter is
+                        // `Refusal::TooLong`), so the log reads "is too big".
+                        // Report once, then stream.
                         stream_instead(
                             &state,
                             &engine,
@@ -1065,7 +1214,7 @@ fn loader_loop(
                             job.generation,
                             &path,
                             duration,
-                            Refusal::TooLong,
+                            Refusal::TooLarge,
                         );
                     }
                     Err(BoundedDecodeError::Failed(message)) => {
@@ -1141,6 +1290,7 @@ fn stream_instead(
             return;
         }
         entry.loading = false;
+        entry.release_after_load = false;
         // Skip and continue: this sound streams from disk and the loader takes
         // the next job. The line is reported once per verdict.
         report = !intentional && entry.refused != Some(reason);
@@ -1705,6 +1855,169 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A trigger that arrives while its preload is decoding does not own the next
+    /// arm (the arm has already rolled on). The decode must still play that
+    /// trigger once, then drop its buffer instead of leaving a resident `Arc`
+    /// that no `BinState.armed` slot owns — that buffer used to survive every
+    /// disarm and eat the whole RAM budget.
+    #[test]
+    fn a_play_only_decode_plays_once_without_staying_resident() {
+        let dir = temp_dir("play-only");
+        let path = dir.join("tone.wav");
+        write_wav(&path, 1);
+
+        let engine = Arc::new(Engine::new(1.0, 1.0, 0.0));
+        let playback = Playback::new(engine.clone());
+        playback.register(81, path.clone(), 1.0, 0.0);
+
+        // A preload is in flight and a trigger is waiting on it, but the arm has
+        // moved to another member, so the trigger marks it play-only.
+        let generation = {
+            let mut state = playback.state.lock().unwrap();
+            let entry = state.get_mut(&81).unwrap();
+            entry.retain = true;
+            entry.loading = true;
+            entry.pending_play = true;
+            entry.generation
+        };
+        assert!(
+            playback.release_after_load(81),
+            "a decode in flight must take the play-only marker"
+        );
+        playback
+            .jobs
+            .send(Job {
+                id: 81,
+                generation,
+                verbose: false,
+                retain: true,
+            })
+            .unwrap();
+
+        let start = Instant::now();
+        while !engine.is_playing() && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            engine.is_playing(),
+            "the play-only decode must still play the pending trigger"
+        );
+        assert!(
+            !playback.info(81).loaded,
+            "a play-only decode must not leave resident samples"
+        );
+        assert_eq!(playback.cache_usage().sounds, 0);
+        assert!(
+            !playback.poll_events().iter().any(|event| matches!(
+                event,
+                PlaybackEvent::Loaded { .. } | PlaybackEvent::Refused { .. }
+            )),
+            "a play-only decode reports neither Loaded nor Refused"
+        );
+
+        // A later legitimate arm still becomes resident: the marker was cleared
+        // by the play-only landing, so this is a normal preload again.
+        playback.set_retain(81, true);
+        playback.ensure_loaded(81);
+        let events = wait_for_events(&playback, Duration::from_secs(5));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, PlaybackEvent::Loaded { .. })),
+            "a later arm must be able to retain the sound, got {events:?}"
+        );
+        assert!(playback.info(81).loaded);
+        assert_eq!(playback.cache_usage().sounds, 1);
+
+        drop(playback);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The process figure is measured once before the decode, so a cache-cap
+    /// refusal that turns into a process-ceiling block cannot be fixed by
+    /// shedding buffers — and shedding them anyway used to empty the cache.
+    #[test]
+    fn eviction_stops_when_a_non_evictable_cap_blocks_after_a_cache_cap() {
+        let caps = policy::Caps::default();
+        let resident = [(1u64, MIB), (2, MIB), (3, MIB)];
+        // A full sound count is the initial (evictable) refusal...
+        let usage = Usage {
+            bytes: 16 * MIB,
+            sounds: policy::RETAINED_SOUND_CAP,
+        };
+        // ...but the process commit is already at its ceiling, so no amount of
+        // eviction will admit the incoming sound.
+        let pinned = Some(caps.process_ceiling);
+
+        let (victims, blocking) =
+            plan_evictions(usage, &lru(&resident), MIB, pinned, &caps, |_| false);
+        assert!(
+            victims.is_empty(),
+            "a pass the process ceiling blocks must evict nothing"
+        );
+        assert_eq!(
+            blocking,
+            Some(Refusal::ProcessCeiling),
+            "the pass must report the cap that actually blocks it, not the SoundCap \
+             the original numbers produced"
+        );
+    }
+
+    /// FR-5.3.11: the reported (and stored) verdict is the one the pass found, so
+    /// a `SoundCap` refusal that exposes the process ceiling reads — and survives a
+    /// tab switch — as the ceiling, not as an evictable cache cap.
+    #[test]
+    fn a_ceiling_exposed_by_shedding_buffers_is_the_reported_reason() {
+        let engine = Engine::new(1.0, 1.0, 0.0);
+        let caps = policy::Caps::default();
+        let frame = Arc::new(vec![0.0f32; 96_000]); // one second, stereo
+        let base = Instant::now();
+
+        let mut entries = HashMap::new();
+        for id in 0..policy::RETAINED_SOUND_CAP as u64 {
+            let mut entry = Playable::new(PathBuf::from(format!("{id}.wav")), 1.0, 0.0);
+            entry.samples = Some(frame.clone());
+            entry.last_used = base - Duration::from_secs(1000 - id);
+            entries.insert(id, entry);
+        }
+        let state = Mutex::new(entries);
+
+        let admission = evict_to_fit(
+            &state,
+            &engine,
+            frame.len() * policy::SAMPLE_BYTES,
+            Some(u64::MAX),
+            Some(caps.process_ceiling),
+            &caps,
+        );
+        assert_eq!(admission, Admission::Refused(Refusal::ProcessCeiling));
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|entry| entry.samples.is_some())
+                .count(),
+            policy::RETAINED_SOUND_CAP,
+            "a pass the ceiling blocks must not shed a single buffer"
+        );
+    }
+
+    /// Every `u64` is a legal member id (an imported file can be `u64::MAX`).
+    /// The accounting must count it instead of treating it as a sentinel.
+    #[test]
+    fn the_maximum_member_id_is_counted_in_cache_usage() {
+        let mut entries = HashMap::new();
+        let mut entry = Playable::new(PathBuf::from("max.wav"), 1.0, 0.0);
+        entry.samples = Some(Arc::new(vec![0.0f32; 480]));
+        entries.insert(u64::MAX, entry);
+
+        // A normal `None` skip counts every resident, including `u64::MAX`.
+        assert_eq!(usage_of(&entries, None).sounds, 1);
+        // A genuine skip of that id excludes only that one.
+        assert_eq!(usage_of(&entries, Some(u64::MAX)).sounds, 0);
+    }
+
     #[test]
     fn a_streamed_sound_gets_its_duration_from_the_probe_worker() {
         let dir = temp_dir("probe");
@@ -1747,15 +2060,16 @@ mod tests {
         };
         let need = 10 * MIB; // 24 + 10 > 32, 16 + 10 fits.
 
-        let victims = plan_evictions(usage, &lru(&resident), need, Some(0), &caps, |_| false);
+        let (victims, _) = plan_evictions(usage, &lru(&resident), need, Some(0), &caps, |_| false);
         assert_eq!(victims, vec![1], "only the oldest buffer has to go");
 
         // The same pass with the oldest busy playing takes the next one.
-        let victims = plan_evictions(usage, &lru(&resident), need, Some(0), &caps, |id| id == 1);
+        let (victims, _) =
+            plan_evictions(usage, &lru(&resident), need, Some(0), &caps, |id| id == 1);
         assert_eq!(victims, vec![2]);
 
         // Nothing to free when the sound already fits.
-        let victims = plan_evictions(usage, &lru(&resident), MIB, Some(0), &caps, |_| false);
+        let (victims, _) = plan_evictions(usage, &lru(&resident), MIB, Some(0), &caps, |_| false);
         assert!(victims.is_empty());
     }
 
@@ -1773,7 +2087,7 @@ mod tests {
             "the count cap is what makes this fail"
         );
 
-        let victims = plan_evictions(usage, &lru(&resident), MIB, Some(0), &caps, |_| false);
+        let (victims, _) = plan_evictions(usage, &lru(&resident), MIB, Some(0), &caps, |_| false);
         assert_eq!(victims, vec![1]);
         // Accounting after the eviction: one sound fewer, byte total reduced.
         assert_eq!(
@@ -1802,11 +2116,13 @@ mod tests {
 
         // The ceiling is measured once per pass, so dropping our own buffers
         // cannot move the verdict: the pass must not evict anything for it.
-        let victims = plan_evictions(usage, &lru(&resident), MIB, pinned, &caps, |_| false);
+        let (victims, blocking) =
+            plan_evictions(usage, &lru(&resident), MIB, pinned, &caps, |_| false);
         assert!(
             victims.is_empty(),
             "a process-ceiling refusal must not empty the cache"
         );
+        assert_eq!(blocking, Some(Refusal::ProcessCeiling));
         assert_eq!(
             policy::admit(
                 Usage {
@@ -1888,7 +2204,7 @@ mod tests {
             &state,
             &engine,
             policy::Caps::default().per_sound_bytes + 1,
-            99,
+            Some(99),
             ROOMY_PROCESS,
             &policy::Caps::default(),
         );
@@ -2001,7 +2317,7 @@ mod tests {
                 &state,
                 &engine,
                 bytes,
-                admitted_id,
+                Some(admitted_id),
                 ROOMY_PROCESS,
                 &policy::Caps::default()
             ),

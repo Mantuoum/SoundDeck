@@ -48,7 +48,12 @@ hairline snapping, drop-outside cancel, hotkey foreground guard` · `2026-12-12 
 drawer: the `N sounds` control (and chip / Edit bin…) opens an inline drawer under the
 card, sharing one `member_row`; the modal editor is gone and `Esc` closes the drawer` ·
 `2026-12-12 — UI polish: drawer/title/member/status labels left-aligned, wider card and
-drawer rhythm, capped device combo, `hotkeys_while_focused` setting` ·
+drawer rhythm, capped device combo, `hotkeys_while_focused` setting` · `2026-12-12 —
+0.7.1 audit round (AUDIT-2026-12-12.md): play-only decode flag so an in-flight press
+cannot leave an unowned resident buffer, ResetRequired rebuilds the decoder in place,
+hover/press tween ids salted, second launch posts to the hidden window, unconfigured Cable
+is never substituted, modal/drop/drag state gated, corrupt snapshot preserved, bounded
+stats log and WASAPI event-handle guard` ·
 `Details live in git history.`
 
 ## 1. Repository layout
@@ -254,6 +259,15 @@ sound streams, and the batch carries on; the line is reported once per verdict.
 `sync_retain` is the passive re-assert the tab-switch sync uses — it keeps `refused` and
 `error`, so A→B→A cannot re-decode an unfittable file or re-log the same line, and it
 clears `pending_play` when a decode is dropped so a stale trigger cannot fire later.
+**Play-only decode**: a bin press that arrives while a member's arm decode is in flight
+marks it `release_after_load` (one lock, so it cannot race the landing). On landing the
+deferred trigger plays through the bounded stream channel and the decoded buffer is
+dropped: `evict_to_fit` is skipped, `samples` stays empty and `retain` goes false —
+the arm has already rolled to the next member, so retaining it would leave an unowned
+`Arc<Vec<f32>>` no `disarm` path can reach, and playing from the buffer would decode a
+whole file for one-shot playback (FR-5.3.12/NFR-8.2.8). The flag is cleared on every
+generation bump / invalidate / replace. `usage_of` takes `skip: Option<u64>`, so
+`u64::MAX` is a legal id rather than a sentinel.
 Events `Loaded/Failed/Refused/Warning` are polled by the UI; `Refused`
 carries `{ id, reason }` and the UI supplies the name.
 

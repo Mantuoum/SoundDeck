@@ -737,9 +737,14 @@ impl Engine {
             mixer.loop_chunk.clear();
             mixer.loop_pos = 0;
         }
-        if let Ok(mut slot) = self.loop_stream.lock() {
-            *slot = Some(stream);
-        }
+        // Poison-tolerant on purpose: if this lock were abandoned on `Err`, the
+        // freshly spawned `stream` would be dropped right here, and its `Drop`
+        // sets the stop flag and then joins — while `mixer.loop_rx` still holds
+        // the receiver, so a decoder parked in a blocking `send` would never see
+        // the flag and the UI thread would hang in that join. Taking the guard
+        // either way keeps the stream owned, so `stop_loop` shuts it down.
+        let mut slot = self.loop_stream.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = Some(stream);
         self.wake_mixer();
         Ok(())
     }

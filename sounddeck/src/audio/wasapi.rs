@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use crossbeam_channel::Sender;
 use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, S_FALSE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -361,14 +361,18 @@ fn render_loop(
             .GetService()
             .map_err(|e| format!("Could not get render client: {e}"))?;
 
-        let event = CreateEventW(None, false, false, PCWSTR::null())
-            .map_err(|e| format!("Could not create audio event: {e}"))?;
-        client
-            .SetEventHandle(event)
-            .map_err(|e| format!("Could not attach audio event: {e}"))?;
-        client
-            .Start()
-            .map_err(|e| format!("Could not start audio stream: {e}"))?;
+        let event = EventHandle::create()?;
+        // The stream is not running yet: on either failure the guard closes the
+        // event and COM unwinds the client, and `Stop` releases a half-attached
+        // stream so the endpoint is never left armed.
+        if let Err(e) = client.SetEventHandle(event.handle()) {
+            let _ = client.Stop();
+            return Err(format!("Could not attach audio event: {e}"));
+        }
+        if let Err(e) = client.Start() {
+            let _ = client.Stop();
+            return Err(format!("Could not start audio stream: {e}"));
+        }
 
         let _ = events.send(AudioEvent::DeviceStarted { slot });
 
@@ -385,7 +389,7 @@ fn render_loop(
                 break;
             }
 
-            let wait = WaitForSingleObject(event, 50);
+            let wait = WaitForSingleObject(event.handle(), 50);
             if wait == WAIT_TIMEOUT {
                 // A live device signals the event continuously. 41 silent
                 // timeouts (~2.05 s) mean the endpoint is gone, not slow.
@@ -475,8 +479,35 @@ fn render_loop(
         }
 
         let _ = client.Stop();
-        let _ = CloseHandle(event);
         result
+    }
+}
+
+/// Owns one `CreateEventW` handle for the lifetime of a render loop.
+///
+/// `HANDLE` is a plain pointer with no `Drop` of its own, so a guard is the
+/// only way an early `?` between `CreateEventW` and the loop's tail cannot leak
+/// it. `CloseHandle` must run after `client.Stop()`; declaration order gives
+/// that (the guard is declared after the client and drops before it).
+struct EventHandle(HANDLE);
+
+impl EventHandle {
+    fn create() -> Result<Self, String> {
+        let raw = unsafe { CreateEventW(None, false, false, PCWSTR::null()) };
+        raw.map(Self)
+            .map_err(|e| format!("Could not create audio event: {e}"))
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 

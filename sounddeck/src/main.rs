@@ -314,10 +314,14 @@ fn run_diag() -> Result<(), String> {
         println!("event: {event:?}");
     }
 
-    let file = std::env::args()
-        .nth(2)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| model::app_dir().join("test_sounds").join("airhorn.wav"));
+    // An explicitly named file must exist: a typo in the argument is a failed
+    // run, not the synthetic smoke test (which is allowed to miss its file).
+    let named = std::env::args().nth(2);
+    let explicit = named.is_some();
+    let file = match named {
+        Some(path) => std::path::PathBuf::from(path),
+        None => model::app_dir().join("test_sounds").join("airhorn.wav"),
+    };
     if file.exists() {
         println!("Decoding {}", file.display());
         let audio = decode_file(&file).map_err(|e| format!("{e:#}"))?;
@@ -340,6 +344,10 @@ fn run_diag() -> Result<(), String> {
         }
         let (m, c) = engine.buffered_frames();
         println!("ring buffered frames: monitor {m}, cable {c}");
+    } else if explicit {
+        // `--diag <missing file>`: bail before "diag OK" so the exit code says
+        // the run failed (main turns this into exit 1 after cleanup).
+        return Err(format!("no test file at {}", file.display()));
     } else {
         println!("No test file at {}", file.display());
     }

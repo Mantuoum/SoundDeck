@@ -796,6 +796,8 @@ pub struct App {
     /// When the settings modal was opened, used for the backdrop/rise tween.
     settings_opened: Instant,
     settings_was_open: bool,
+    /// Previous `modal_open()` value, so opening a dialog can drop text focus.
+    modal_was_open: bool,
     settings_tab: SettingsTab,
     settings_tab_fade: Instant,
     /// Theme ids/names for the Appearance dropdown; rebuilt only on reload.
@@ -1010,6 +1012,7 @@ impl App {
             page_fade: since(10),
             settings_opened: since(10),
             settings_was_open: false,
+            modal_was_open: false,
             settings_tab: SettingsTab::Playback,
             settings_tab_fade: since(10),
             theme_choices,
@@ -2635,16 +2638,10 @@ impl App {
         };
 
         // Writing over settings.json/libraries.json would replace the file the app
-        // owns with a bundle it cannot load back.
+        // owns with a bundle it cannot load back; the same goes for the recovery
+        // sidecars, which the next launch would promote or read as a backup.
         let base = model::app_dir();
-        let target = canonical_key(&path);
-        let own_config = [
-            storage::settings_path(&base),
-            storage::libraries_path(&base),
-        ]
-        .iter()
-        .any(|own| canonical_key(own) == target);
-        if own_config {
+        if is_own_config_file(&path, &base) {
             self.log(
                 StatusKind::Warning,
                 format!(
@@ -2946,6 +2943,10 @@ impl App {
         for warning in theme::set_theme(&self.cfg.theme) {
             self.log(StatusKind::Warning, warning);
         }
+        // Theme files can come and go while the app runs, so resolve against the
+        // folder now rather than the Appearance dropdown's last snapshot — and
+        // refresh that snapshot at the same time.
+        self.theme_choices = theme::available();
         if !self
             .theme_choices
             .iter()
@@ -3198,12 +3199,16 @@ impl App {
     }
 
     fn apply_routes(&mut self) {
+        // Resolve Monitor first, but keep its fallback off the endpoint Cable is
+        // configured for: otherwise unplugging Monitor can make its substitute
+        // steal Cable's device and the engine has to close Cable (FR-5.5.2).
+        let cable_endpoint = slot_endpoint(&self.cfg, Slot::Cable).0.clone();
         let monitor = route_slot(
             &self.devices,
             self.default_device.as_deref(),
             Slot::Monitor,
             &self.cfg,
-            None,
+            cable_endpoint.as_deref(),
         );
         let cable = route_slot(
             &self.devices,
@@ -4297,7 +4302,11 @@ impl App {
 
         // Drop files overlay is drawn in update(); this only consumes the drop.
         // On a card the files join that bin; anywhere else each file becomes its
-        // own one-file bin.
+        // own one-file bin. A modal backdrop blocks clicks but not raw file-drop
+        // input, so a dialog must not let a drop mutate the board behind it.
+        if self.modal_open() {
+            return;
+        }
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw
                 .dropped_files
@@ -6448,7 +6457,12 @@ impl App {
             }
             _ => {}
         }
-        ctx.request_repaint();
+        // Only a live drag needs another frame. A stale `drag` (release outside
+        // the undecorated window, where no `drag_stopped` event arrives) would
+        // otherwise request repaints forever and break the idle cadence.
+        if ctx.input(|i| i.pointer.primary_down()) {
+            ctx.request_repaint();
+        }
     }
 
     fn drag_ghost(&mut self, ctx: &egui::Context) {
@@ -6490,7 +6504,7 @@ impl App {
     }
 
     fn draw_drop_overlay(&mut self, ctx: &egui::Context) {
-        if self.show_settings {
+        if self.show_settings || self.modal_open() {
             return;
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -6904,6 +6918,17 @@ impl eframe::App for App {
         }
         self.settings_was_open = self.show_settings;
 
+        // A dialog owns the keyboard. egui's Modal does not clear text focus, so
+        // a focused search field would keep receiving keystrokes behind it (and
+        // behind the capture dialog, bind a chord *and* type into search). The
+        // rename/gain modals are excluded: their own TextEdit took the focus when
+        // they painted, so stopping text input here would break those dialogs.
+        let modal = self.modal_open();
+        if modal && !self.modal_was_open && self.renaming.is_none() && self.gaining.is_none() {
+            ctx.memory_mut(|memory| memory.stop_text_input());
+        }
+        self.modal_was_open = modal;
+
         // Debounce filtering: typing must never re-scan the whole library per
         // keystroke, and a huge library must never block the frame.
         let typed = self.search.trim().to_lowercase();
@@ -7085,6 +7110,12 @@ impl eframe::App for App {
         self.draw_drop_overlay(&ctx);
         self.drag_target(&ctx);
         self.drag_ghost(&ctx);
+        // Actions have been applied by now, so a drag that is still here with
+        // the button up lost its release (no mouse capture on this window).
+        // Drop the stale state instead of keeping hints alive until the next Esc.
+        if self.drag.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+            self.drag = None;
+        }
         self.modals(&ctx);
 
         // Undo the focus block a Ctrl+Tab press parked in `global_shortcuts`
@@ -7171,6 +7202,41 @@ fn canonical_key(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .to_lowercase()
+}
+
+/// Sidecars the storage layer writes beside a live config file. `free_path`
+/// appends `.2`…`.99` to a taken snapshot name, so those are covered too.
+const CONFIG_SIDECARS: [&str; 4] = ["tmp", "bak", "corrupt", "staged"];
+
+/// Export must not write over the app's own config or its recovery sidecars:
+/// `write_text_atomic` would leave a parseable `.tmp` that the next launch
+/// promotes, or clobber a numbered corrupt snapshot the user may need.
+fn is_own_config_file(path: &Path, base: &Path) -> bool {
+    if canonical_key(path.parent().unwrap_or(path)) != canonical_key(&base.join("config")) {
+        return false;
+    }
+    let Some(name) = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+    else {
+        return false;
+    };
+    [storage::settings_path(base), storage::libraries_path(base)]
+        .iter()
+        .any(|own| {
+            let stem = own
+                .file_name()
+                .map(|stem| stem.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            name == stem
+                || CONFIG_SIDECARS.iter().any(|suffix| {
+                    let prefix = format!("{stem}.{suffix}");
+                    name == prefix
+                        || name
+                            .strip_prefix(&format!("{prefix}."))
+                            .is_some_and(|number| number.parse::<u32>().is_ok())
+                })
+        })
 }
 
 /// Claim `path` for this import batch; false when an earlier path already
@@ -8797,7 +8863,11 @@ fn hotkey_pill(
     font_size: f32,
 ) -> bool {
     let pill = ui.interact(rect, id, Sense::click());
-    let hover = anim::hover(ui, id, pill.hovered());
+    // `hover` and `press` both key their tween with `Id::unique(id)`, so they
+    // must get different ids: sharing one slot makes each call reset the other's
+    // target every frame, which repaints forever and paints a pressed overlay
+    // while merely hovering.
+    let hover = anim::hover(ui, id.with("hover"), pill.hovered());
     let border = if capture_active {
         theme::red()
     } else if pill.hovered() {
@@ -8816,7 +8886,7 @@ fn hotkey_pill(
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
-    let press = anim::press(ui, id, pill.is_pointer_button_down_on());
+    let press = anim::press(ui, id.with("press"), pill.is_pointer_button_down_on());
     press_overlay(painter, rect, theme::RADIUS_MD, press);
     // The label is cached on the bin; only the colour depends on the modal.
     let (label, color) = match &bin.hotkey_label {
@@ -8886,7 +8956,7 @@ fn ram_chip(
         ("DISK", theme::faint())
     };
     let chip = ui.interact(rect, id, Sense::click());
-    let hover = anim::hover(ui, id, chip.hovered());
+    let hover = anim::hover(ui, id.with("hover"), chip.hovered());
     painter.rect(
         rect,
         CornerRadius::same(theme::RADIUS_MD),
@@ -8894,7 +8964,7 @@ fn ram_chip(
         Stroke::new(1.0_f32, theme::mix(theme::card(), color, 60.0 / 255.0)),
         StrokeKind::Inside,
     );
-    let press = anim::press(ui, id, chip.is_pointer_button_down_on());
+    let press = anim::press(ui, id.with("press"), chip.is_pointer_button_down_on());
     press_overlay(painter, rect, theme::RADIUS_MD, press);
     painter.text(
         rect.center(),
@@ -10296,7 +10366,9 @@ fn route_slot(
     default_id: Option<&str>,
     slot: Slot,
     cfg: &storage::Settings,
-    monitor: Option<&str>,
+    // `exclude`: endpoint id the fallback must avoid (the other slot's resolved or
+    // configured device), so one endpoint cannot end up serving both slots.
+    exclude: Option<&str>,
 ) -> SlotRoute {
     if slot_is_silent(cfg, slot) {
         return SlotRoute {
@@ -10311,8 +10383,20 @@ fn route_slot(
             substituted: None,
         };
     }
+    let configured = name.clone().or_else(|| id.clone());
+    // An unconfigured Cable is the first-run state, not a device that vanished:
+    // startup (`resolve_outputs`) only seeds it when a virtual cable exists, so
+    // substituting an arbitrary second output here would start playing on it
+    // with no log line (FR-5.5.7/5.5.9). Monitor keeps its default first-run
+    // device; that case is covered by `an_unconfigured_slot_takes_the_default_without_a_warning`.
+    if configured.is_none() && slot == Slot::Cable {
+        return SlotRoute {
+            device: None,
+            substituted: None,
+        };
+    }
 
-    let free = |device: &&DeviceInfo| monitor.map(|id| device.id != id).unwrap_or(true);
+    let free = |device: &&DeviceInfo| exclude.map(|id| device.id != id).unwrap_or(true);
     let by_default = || {
         default_id
             .and_then(|id| {
@@ -10335,7 +10419,6 @@ fn route_slot(
 
     // Nothing configured and nothing to fall back to is the first-run state, not
     // a failure; only a configured-but-gone device is worth reporting.
-    let configured = name.clone().or_else(|| id.clone());
     let substituted = fallback.as_ref().and_then(|device| {
         configured
             .map(|configured| format!("\"{configured}\" not found - using \"{}\"", device.name))
@@ -11579,6 +11662,107 @@ mod tests {
         let route = route_slot(&empty, None, Slot::Monitor, &cfg, None);
         assert!(route.device.is_none());
         assert!(route.substituted.is_none());
+    }
+
+    /// Startup only seeds Cable when a virtual device exists, so a later re-route
+    /// must not quietly start playing on an arbitrary second output.
+    #[test]
+    fn an_unconfigured_cable_slot_stays_silent_when_no_virtual_device_exists() {
+        let devices = vec![device("speakers", "Speakers"), device("headset", "Headset")];
+        let cfg = storage::Settings::default();
+        let route = route_slot(
+            &devices,
+            Some("speakers"),
+            Slot::Cable,
+            &cfg,
+            Some("speakers"),
+        );
+        assert!(route.device.is_none());
+        assert!(route.substituted.is_none());
+    }
+
+    /// A configured cable that vanished is still a substitution, reported in the
+    /// log — that is the case the guard above must not swallow.
+    #[test]
+    fn a_gone_cable_device_is_still_substituted_and_reported() {
+        let devices = vec![
+            device("speakers", "Speakers"),
+            device("cable-in", "CABLE Input (VB-Audio)"),
+        ];
+        let mut cfg = storage::Settings::default();
+        set_slot_endpoint(
+            &mut cfg,
+            Slot::Cable,
+            Some("gone".into()),
+            Some("Old Cable".into()),
+        );
+        let route = route_slot(
+            &devices,
+            Some("speakers"),
+            Slot::Cable,
+            &cfg,
+            Some("speakers"),
+        );
+        assert_eq!(route.device.map(|d| d.id), Some("cable-in".to_string()));
+        assert_eq!(
+            route.substituted.as_deref(),
+            Some("\"Old Cable\" not found - using \"CABLE Input (VB-Audio)\"")
+        );
+    }
+
+    /// The Monitor fallback avoids the endpoint Cable is configured for.
+    #[test]
+    fn a_monitor_substitute_should_not_take_the_configured_cable_endpoint() {
+        let devices = vec![device("speakers", "Speakers"), device("headset", "Headset")];
+        let mut cfg = storage::Settings::default();
+        set_slot_endpoint(
+            &mut cfg,
+            Slot::Monitor,
+            Some("gone".into()),
+            Some("Old Monitor".into()),
+        );
+        set_slot_endpoint(
+            &mut cfg,
+            Slot::Cable,
+            Some("headset".into()),
+            Some("Headset".into()),
+        );
+        // `apply_routes` passes Cable's configured id as the exclusion.
+        let route = route_slot(
+            &devices,
+            Some("headset"),
+            Slot::Monitor,
+            &cfg,
+            Some("headset"),
+        );
+        assert_eq!(route.device.map(|d| d.id), Some("speakers".to_string()));
+    }
+
+    /// Export may not write the live config or any of its recovery sidecars.
+    #[test]
+    fn an_export_should_refuse_the_config_folder_s_sidecars() {
+        let base = std::path::PathBuf::from("C:/sounddeck-test-base");
+        for name in [
+            "settings.json",
+            "libraries.json",
+            "settings.json.tmp",
+            "libraries.json.bak",
+            "libraries.json.corrupt",
+            "settings.json.corrupt.17",
+            "libraries.json.staged",
+            "settings.json.bak.2",
+        ] {
+            assert!(
+                is_own_config_file(&base.join("config").join(name), &base),
+                "{name} must be protected"
+            );
+        }
+        for name in ["my-board.json", "notes.tmp", "settings.json.old"] {
+            assert!(
+                !is_own_config_file(&base.join("config").join(name), &base),
+                "{name} must remain exportable"
+            );
+        }
     }
 
     /// "None (silent)" is a stored choice, not an empty endpoint: both routing

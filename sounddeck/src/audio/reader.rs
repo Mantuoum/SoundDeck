@@ -22,6 +22,11 @@ use super::resample::StereoResampler;
 /// A corrupt file can emit a few bad packets; this many in a row is fatal.
 const MAX_DECODE_ERRORS: usize = 64;
 
+/// A chained file resets once per logical stream, so a few in a row are
+/// routine. This many without a decoded packet in between means the demuxer is
+/// not making progress and the file cannot be played.
+const MAX_CONSECUTIVE_RESETS: usize = 64;
+
 struct Source {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
@@ -49,27 +54,46 @@ impl Source {
             )
             .with_context(|| format!("Unsupported or corrupt audio file: {}", path.display()))?;
 
-        let (track_id, params) = {
-            let track = format
-                .default_track(TrackType::Audio)
-                .ok_or_else(|| anyhow::anyhow!("No decodable audio track"))?;
-            let params = track
-                .codec_params
-                .as_ref()
-                .and_then(|params| params.audio())
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("No decodable audio track"))?;
-            (track.id, params)
-        };
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&params, &AudioDecoderOptions::default())
-            .context("No decoder for this audio format")?;
-
+        let (track_id, decoder) = Self::configure(&*format)?;
         Ok(Self {
             format,
             decoder,
             track_id,
         })
+    }
+
+    /// Picks the default audio track and builds a decoder for its parameters.
+    ///
+    /// Shared by `open` and `reset`: the contract after `ResetRequired` is
+    /// "re-examine the track list and re-create all decoders", which is exactly
+    /// this step against the same format reader.
+    fn configure(format: &dyn FormatReader) -> Result<(u32, Box<dyn AudioDecoder>)> {
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| anyhow::anyhow!("No decodable audio track"))?;
+        let params = track
+            .codec_params
+            .as_ref()
+            .and_then(|params| params.audio())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No decodable audio track"))?;
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&params, &AudioDecoderOptions::default())
+            .context("No decoder for this audio format")?;
+        Ok((track.id, decoder))
+    }
+
+    /// Rebuilds the decoder and track id in place after the demuxer signalled
+    /// `ResetRequired` (a new logical stream, e.g. a chained Ogg file).
+    ///
+    /// Reopening the file here would be wrong: the demuxer raises the reset
+    /// *after* moving to the next stream, so a reopen jumps back to byte 0,
+    /// replays the first stream, resets again, and loops forever.
+    fn reset(&mut self) -> Result<()> {
+        let (track_id, decoder) = Self::configure(&*self.format)?;
+        self.track_id = track_id;
+        self.decoder = decoder;
+        Ok(())
     }
 
     /// Rewinds to the start, or reopens the file when the container cannot seek.
@@ -97,6 +121,7 @@ pub struct PcmReader {
     resampler: Option<StereoResampler>,
     spec: Option<(u32, usize)>,
     consecutive_errors: usize,
+    consecutive_resets: usize,
 }
 
 impl PcmReader {
@@ -113,6 +138,7 @@ impl PcmReader {
             resampler: None,
             spec: None,
             consecutive_errors: 0,
+            consecutive_resets: 0,
         })
     }
 
@@ -124,7 +150,7 @@ impl PcmReader {
                 Ok(Some(packet)) => packet,
                 Ok(None) => return Ok(false),
                 Err(SymphoniaError::ResetRequired) => {
-                    self.reopen()?;
+                    self.on_reset()?;
                     continue;
                 }
                 Err(err) => return Err(err).context("Failed while reading audio packets"),
@@ -136,6 +162,7 @@ impl PcmReader {
             let decoded = match self.source.decoder.decode(&packet) {
                 Ok(decoded) => {
                     self.consecutive_errors = 0;
+                    self.consecutive_resets = 0;
                     decoded
                 }
                 Err(SymphoniaError::DecodeError(_)) => {
@@ -151,7 +178,7 @@ impl PcmReader {
                     return Ok(false);
                 }
                 Err(SymphoniaError::ResetRequired) => {
-                    self.reopen()?;
+                    self.on_reset()?;
                     continue;
                 }
                 Err(err) => return Err(err).context("Failed while decoding audio"),
@@ -200,14 +227,26 @@ impl PcmReader {
         self.resampler = None;
         self.spec = None;
         self.consecutive_errors = 0;
+        self.consecutive_resets = 0;
         self.source.rewind(&self.path)
     }
 
-    fn reopen(&mut self) -> Result<()> {
-        self.source = Source::open(&self.path)?;
+    /// Recovers from a `ResetRequired` signal.
+    ///
+    /// Only the decoder is stale — the demuxer has moved on to the next logical
+    /// stream and the file position must be kept. The resampler is rebuilt from
+    /// scratch on the next packet, because the new stream may use a different
+    /// rate or channel count; a few interpolation-tail frames are lost at the
+    /// boundary (the caller already owns the previous block, so there is nowhere
+    /// to drain them into).
+    fn on_reset(&mut self) -> Result<()> {
+        self.consecutive_resets += 1;
+        if self.consecutive_resets > MAX_CONSECUTIVE_RESETS {
+            bail!("Audio stream keeps resetting in {}", self.path.display());
+        }
         self.resampler = None;
         self.spec = None;
-        Ok(())
+        self.source.reset()
     }
 }
 
@@ -349,5 +388,30 @@ mod tests {
     #[test]
     fn missing_file_is_an_error() {
         assert!(PcmReader::open(Path::new("Z:\\nope.wav")).is_err());
+    }
+
+    #[test]
+    fn a_reset_chain_should_bail_out_after_the_cap() {
+        let dir = temp("reset-cap");
+        let path = dir.join("tone.wav");
+        write_wav(&path, 0.1, 2, 48_000);
+        let mut reader = PcmReader::open(&path).unwrap();
+        // A hostile file can raise `ResetRequired` forever; the counter is the
+        // only thing that stops it, and it must bail before touching the source.
+        reader.consecutive_resets = MAX_CONSECUTIVE_RESETS;
+        assert!(reader.on_reset().is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rewind_should_clear_the_reset_counter() {
+        let dir = temp("reset-rewind");
+        let path = dir.join("tone.wav");
+        write_wav(&path, 0.1, 2, 48_000);
+        let mut reader = PcmReader::open(&path).unwrap();
+        reader.consecutive_resets = 3;
+        reader.rewind().unwrap();
+        assert_eq!(reader.consecutive_resets, 0);
+        let _ = fs::remove_dir_all(dir);
     }
 }

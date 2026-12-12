@@ -5,7 +5,9 @@
 //!
 //! A release build has no console attached (`windows_subsystem = "windows"`),
 //! so the reporter appends one line every five seconds to
-//! `%TEMP%\sounddeck-stats.log` instead of printing to stderr.
+//! `%TEMP%\sounddeck-stats.log` instead of printing to stderr. That file is
+//! capped ([`STATS_LOG_LIMIT`]) because `--stats` may be left on for a whole
+//! session.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -41,13 +43,23 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Ceiling for `%TEMP%\sounddeck-stats.log`. One report line is ~200 bytes per
+/// 5 s tick (~3.5 MB/day), so a session left running would otherwise grow
+/// `%TEMP%` without bound. Nothing reads the log programmatically: it is
+/// handed to a human, so the newest lines are the ones worth keeping.
+const STATS_LOG_LIMIT: u64 = 64 * 1024;
+
+/// How much of the log survives a trim, as a fraction of [`STATS_LOG_LIMIT`].
+/// Half the cap means the next trim is hundreds of lines away.
+const STATS_LOG_KEEP: u64 = STATS_LOG_LIMIT / 2;
+
 /// Starts the five-second reporter and returns the log path. The caller drops it
 /// today; surfacing it in the activity log is a `plan.md` item.
 pub fn start_reporter() -> std::path::PathBuf {
     ENABLED.store(true, Ordering::Relaxed);
     let path = std::env::temp_dir().join("sounddeck-stats.log");
     let written = path.clone();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("sounddeck-stats".into())
         .spawn(move || {
             let mut last = Instant::now();
@@ -56,17 +68,59 @@ pub fn start_reporter() -> std::path::PathBuf {
                 let elapsed = last.elapsed().as_secs_f64().max(0.001);
                 last = Instant::now();
                 let line = report(elapsed);
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&written)
-                {
-                    let _ = writeln!(file, "{line}");
-                }
+                append_stats_line(&written, &line);
             }
         })
-        .ok();
+        .is_ok();
+    if !spawned {
+        // With no reporter the counters are pure cost: leave them off rather
+        // than ticking every call site into numbers nobody ever reads.
+        ENABLED.store(false, Ordering::Relaxed);
+    }
     path
+}
+
+/// Appends one report line, dropping the oldest lines first once the log has
+/// passed [`STATS_LOG_LIMIT`].
+///
+/// The size check is a `metadata` call, so a normal tick never reads the file;
+/// only a trim (once every few hundred lines) touches its contents.
+fn append_stats_line(path: &std::path::Path, line: &str) {
+    let too_big = std::fs::metadata(path)
+        .map(|meta| meta.len() > STATS_LOG_LIMIT)
+        .unwrap_or(false);
+    if too_big && rewrite_stats_log(path, line) {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Rewrites an oversized log with its newest `STATS_LOG_KEEP` bytes plus `line`,
+/// cutting at a line boundary so the surviving file never starts mid-report.
+/// Returns `false` when the file could not be read or rewritten, leaving the
+/// plain append path to try.
+fn rewrite_stats_log(path: &std::path::Path, line: &str) -> bool {
+    let Ok(body) = std::fs::read(path) else {
+        return false;
+    };
+    let start = body.len().saturating_sub(STATS_LOG_KEEP as usize);
+    // Cut after the first newline at or past `start`; a tail with no newline at
+    // all is pathological (one giant line), so it falls back to just `line`.
+    let cut = body[start..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|offset| start + offset + 1)
+        .unwrap_or(body.len());
+    let mut text = body[cut..].to_vec();
+    text.extend_from_slice(line.as_bytes());
+    text.push(b'\n');
+    std::fs::write(path, text).is_ok()
 }
 
 fn report(elapsed: f64) -> String {
@@ -201,5 +255,36 @@ mod tests {
             assert!(line.contains(&format!("pop{slot}=")), "{line}");
         }
         assert!(line.contains("stream_underruns="), "{line}");
+    }
+
+    /// `--stats` may stay on for a whole session, so the log is capped: past the
+    /// limit the oldest lines go, the newest arrives, and the surviving file
+    /// still starts on a whole report line.
+    #[test]
+    fn append_stats_line_should_drop_the_oldest_lines_once_the_log_is_full() {
+        let name = format!("sounddeck-stats-cap-{}.log", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+
+        // A missing file is simply created.
+        append_stats_line(&path, "first");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+
+        let line = "[stats] fps=30.0 frame_avg_ms=1.00 mixer_iters=200 mix";
+        let mut body = String::new();
+        while body.len() as u64 <= STATS_LOG_LIMIT + 4096 {
+            body.push_str(line);
+            body.push('\n');
+        }
+        std::fs::write(&path, &body).unwrap();
+
+        append_stats_line(&path, "newest");
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        let len = after.len() as u64;
+        assert!(len <= STATS_LOG_LIMIT, "{len} bytes");
+        assert!(after.starts_with("[stats] "), "cut mid-line: {after:?}");
+        assert!(after.ends_with("newest\n"), "tail: {after:?}");
+        let _ = std::fs::remove_file(&path);
     }
 }

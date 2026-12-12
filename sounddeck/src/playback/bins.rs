@@ -215,9 +215,13 @@ impl Bins {
 
         self.playback.play(member);
         // Drop the played buffer unless it is the one being armed again (a
-        // one-file bin). A decode still in flight is left alone: disarming it
-        // would cancel the pending play this trigger just deferred.
-        if plan.arm != Some(member) && !self.playback.info(member).loading {
+        // one-file bin). A decode still in flight is not disarmed: that would
+        // cancel the pending play this trigger just deferred. Instead it is
+        // marked play-only, so the loader plays the fresh buffer once and drops
+        // it rather than admitting a resident `Arc` that no arm will ever own.
+        // The check and the mark happen under one lock, so a decode cannot slip
+        // between them and land resident with no owner.
+        if plan.arm != Some(member) && !self.playback.release_after_load(member) {
             self.playback.set_retain(member, false);
         }
         self.apply(plan);

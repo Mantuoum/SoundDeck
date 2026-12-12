@@ -104,9 +104,10 @@ impl Default for Settings {
 
 impl Settings {
     pub fn normalize(&mut self) {
-        if self.version < SETTINGS_VERSION {
-            self.version = SETTINGS_VERSION;
-        }
+        // One shape for every version, so the stamp is always the current one: a
+        // newer stamp carried into a save would label v2 content as a version it
+        // is not, and a reader trusting the stamp would then be wrong.
+        self.version = SETTINGS_VERSION;
         self.monitor_volume = finite_or(self.monitor_volume, 1.0).clamp(0.0, 1.0);
         self.cable_volume = finite_or(self.cable_volume, 1.0).clamp(0.0, 1.0);
         self.master_gain_db = finite_or(self.master_gain_db, 0.0).clamp(0.0, 12.0);
@@ -444,12 +445,18 @@ pub fn parse_libraries_value(value: &serde_json::Value) -> Result<LibrariesFile,
         .and_then(|version| version.as_u64())
         .unwrap_or(0);
     // A file without a version stamp is judged by shape: only v3 libraries carry
-    // `bins`.
+    // `bins`. Every library is inspected, not just the first: one empty tab at
+    // the front (it has no `bins` key) must not make a whole v3 board look v2,
+    // because the v2 upgrade would then produce no bins and `normalize()` would
+    // keep the tabs empty — the board wiped, silently.
     let looks_v3 = value
         .get("libraries")
         .and_then(|libraries| libraries.as_array())
-        .and_then(|libraries| libraries.first())
-        .map(|library| library.get("bins").is_some())
+        .map(|libraries| {
+            libraries
+                .iter()
+                .any(|library| library.get("bins").is_some())
+        })
         .unwrap_or(false);
 
     if version >= LIBRARIES_VERSION as u64 || (version == 0 && looks_v3) {
@@ -513,18 +520,18 @@ pub fn libraries_path(base: &Path) -> std::path::PathBuf {
 
 /// Load both files, importing the legacy single config on first run.
 pub fn load(base: &Path) -> Loaded {
-    let dir = dir_of(base);
     let settings_file = settings_path(base);
     let libraries_file = libraries_path(base);
     let legacy = base.join(crate::model::CONFIG_FILE);
     let mut warnings = Vec::new();
+    let configs: [&Path; 2] = [settings_file.as_path(), libraries_file.as_path()];
 
     // Import only when neither new file exists. A half-written config (say
     // libraries.json beside a missing settings.json) is recovered from its
     // sidecars and defaults; it must never be overwritten by the legacy import.
     if legacy.exists() && !(settings_file.exists() || libraries_file.exists()) {
         if let Some(loaded) = migrate::import(base, &mut warnings) {
-            io::sweep_tmp(&dir);
+            io::sweep_tmp(&configs);
             // `import` returns its own warnings inside `loaded`.
             return loaded;
         }
@@ -544,7 +551,7 @@ pub fn load(base: &Path) -> Loaded {
     warnings.extend(libraries.normalize());
     fix_active_library(&mut settings, &libraries.libraries);
 
-    io::sweep_tmp(&dir);
+    io::sweep_tmp(&configs);
 
     Loaded {
         settings,
@@ -765,6 +772,34 @@ mod tests {
         assert_eq!(file.libraries[0].bins[0].sounds[0].id, 3);
     }
 
+    /// An unstamped v3 board whose first tab is empty (no `bins` key at all)
+    /// must still be read as v3. Judging by the first library alone sent it down
+    /// the v2 upgrade, which produced no bins: the board was wiped silently.
+    #[test]
+    fn an_unstamped_v3_file_with_an_empty_first_tab_should_keep_later_bins() {
+        let text = json!({
+            "libraries": [
+                { "id": 1, "name": "Empty" },
+                { "id": 2, "name": "Main", "bins": [{
+                    "id": 4, "name": "Laughs", "hotkey": "Ctrl+1",
+                    "sounds": [{ "id": 4, "path": "audio/a.wav" }]
+                }] }
+            ]
+        })
+        .to_string();
+
+        let mut file = parse_libraries_text(&text).expect("shape decides");
+        file.normalize();
+
+        assert_eq!(file.version, LIBRARIES_VERSION);
+        assert_eq!(file.libraries.len(), 2);
+        assert_eq!(
+            file.libraries[1].bins[0].name, "Laughs",
+            "the later tab's bins survived the shape check"
+        );
+        assert_eq!(file.libraries[1].bins[0].sounds[0].path, "audio/a.wav");
+    }
+
     #[test]
     fn a_v3_file_keeps_its_bins() {
         let text = json!({
@@ -890,6 +925,19 @@ mod tests {
             "the silent label must survive a stray space"
         );
         assert_eq!(settings.cable_name.as_deref(), Some("Cable"));
+    }
+
+    /// The settings shape is fixed, so a stamp from a newer build is overwritten
+    /// rather than written back: v2 content labelled with a newer version would
+    /// mislead every future reader.
+    #[test]
+    fn a_newer_settings_stamp_should_be_written_back_as_the_current_one() {
+        let mut settings = Settings {
+            version: SETTINGS_VERSION + 7,
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.version, SETTINGS_VERSION);
     }
 
     #[test]
