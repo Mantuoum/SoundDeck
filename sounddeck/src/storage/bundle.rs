@@ -9,15 +9,16 @@
 
 use std::path::{Component, Path};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::io::strip_bom;
-use super::{fix_active_library, LibrariesFile, LibrariesRef, LibraryConfig, Settings};
+use super::{fix_active_library, parse_libraries_value, LibrariesRef, LibraryConfig, Settings};
 
 /// Stamped into every bundle; a document without it is not a configuration.
 pub const BUNDLE_KIND: &str = "sounddeck";
 /// Bundle layout version. A higher number means a newer build wrote it.
-pub const BUNDLE_VERSION: u32 = 1;
+/// 2 nests sounds inside bins (libraries schema v3); 1 is upgraded on import.
+pub const BUNDLE_VERSION: u32 = 2;
 
 /// What an imported bundle carries, already normalized.
 pub struct Bundle {
@@ -81,18 +82,6 @@ struct BundleOut<'a> {
     libraries: LibrariesRef<'a>,
 }
 
-/// The bundle as read. `settings`/`libraries` are required: a document missing
-/// either is not a bundle and must not silently import as an empty board.
-#[derive(Deserialize)]
-struct BundleIn {
-    #[serde(default)]
-    app: String,
-    #[serde(default)]
-    bundle: u32,
-    settings: Settings,
-    libraries: LibrariesFile,
-}
-
 /// Serialize the whole configuration as one bundle.
 pub fn to_json(settings: &Settings, libraries: &[LibraryConfig]) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(&BundleOut {
@@ -109,32 +98,49 @@ pub fn read(path: &Path) -> Result<Bundle, BundleError> {
     parse(strip_bom(&text))
 }
 
-/// Parse and validate bundle text. Pure: no I/O, so the reject paths are cheap
-/// to test.
+/// The bundle as read is two-stage: the stamps first, then the two payloads.
+/// A single-shape deserialise would accept a v1 payload as an empty v3 board
+/// (container `#[serde(default)]` plus ignored unknown fields), so the libraries
+/// member goes through the same version-aware parser as the config file.
 pub fn parse(text: &str) -> Result<Bundle, BundleError> {
-    let bundle: BundleIn =
+    let document: serde_json::Value =
         serde_json::from_str(text).map_err(|err| BundleError::Parse(err.to_string()))?;
-    if bundle.app != BUNDLE_KIND {
+
+    let app = document
+        .get("app")
+        .and_then(|app| app.as_str())
+        .unwrap_or_default();
+    if app != BUNDLE_KIND {
         return Err(BundleError::Foreign);
     }
-    if bundle.bundle == 0 {
+    let version = document
+        .get("bundle")
+        .and_then(|bundle| bundle.as_u64())
+        .unwrap_or(0);
+    if version == 0 {
         return Err(BundleError::Parse(
             "the bundle version is missing".to_string(),
         ));
     }
-    if bundle.bundle > BUNDLE_VERSION {
-        return Err(BundleError::Newer(bundle.bundle));
+    if version > BUNDLE_VERSION as u64 {
+        return Err(BundleError::Newer(version as u32));
     }
 
-    let BundleIn {
-        mut settings,
-        mut libraries,
-        ..
-    } = bundle;
+    let settings_value = document
+        .get("settings")
+        .ok_or_else(|| BundleError::Parse("the settings member is missing".to_string()))?;
+    let libraries_value = document
+        .get("libraries")
+        .ok_or_else(|| BundleError::Parse("the libraries member is missing".to_string()))?;
+
+    let mut settings: Settings = serde_json::from_value(settings_value.clone())
+        .map_err(|err| BundleError::Parse(err.to_string()))?;
+    let mut libraries = parse_libraries_value(libraries_value).map_err(BundleError::Parse)?;
+
     // Same normalization as a config load: a bundle is not trusted more than a
     // hand-edited file.
     settings.normalize();
-    libraries.normalize();
+    let _ = libraries.normalize();
     fix_active_library(&mut settings, &libraries.libraries);
 
     // Checked after normalization, which never rewrites a path.
@@ -148,7 +154,8 @@ pub fn parse(text: &str) -> Result<Bundle, BundleError> {
     if let Some(path) = libraries
         .libraries
         .iter()
-        .flat_map(|library| library.sounds.iter())
+        .flat_map(|library| library.bins.iter())
+        .flat_map(|bin| bin.sounds.iter())
         .map(|sound| sound.path.as_str())
         .find(|path| escapes_app_folder(path))
     {
@@ -164,17 +171,24 @@ pub fn parse(text: &str) -> Result<Bundle, BundleError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{SoundConfig, LIBRARIES_VERSION};
+    use crate::storage::{BinConfig, LibrariesFile, SoundConfig, LIBRARIES_VERSION};
 
     fn sound(id: u64, name: &str) -> SoundConfig {
         SoundConfig {
             id,
-            name: name.into(),
             path: format!("audio/{name}.wav"),
-            hotkey: Some("Ctrl+1".into()),
             volume: 0.8,
             gain_db: 0.0,
             ram: Some(true),
+        }
+    }
+
+    fn bin(id: u64, name: &str, sounds: Vec<SoundConfig>) -> BinConfig {
+        BinConfig {
+            id,
+            name: name.into(),
+            hotkey: Some("Ctrl+1".into()),
+            sounds,
         }
     }
 
@@ -183,15 +197,19 @@ mod tests {
             LibraryConfig {
                 id: 1,
                 name: "Main".into(),
-                sounds: vec![sound(1, "airhorn")],
+                bins: vec![bin(1, "airhorn", vec![sound(1, "airhorn")])],
             },
             LibraryConfig {
                 id: 2,
                 name: "Voices".into(),
-                sounds: vec![SoundConfig {
-                    gain_db: 3.5,
-                    ..sound(2, "hello")
-                }],
+                bins: vec![bin(
+                    2,
+                    "hello",
+                    vec![SoundConfig {
+                        gain_db: 3.5,
+                        ..sound(2, "hello")
+                    }],
+                )],
             },
         ]
     }
@@ -236,18 +254,38 @@ mod tests {
         );
         assert!(bundle.settings.minimize_to_tray);
         assert_eq!(bundle.libraries.len(), 2);
-        assert_eq!(bundle.libraries[1].sounds[0].name, "hello");
-        assert!((bundle.libraries[1].sounds[0].gain_db - 3.5).abs() < 1e-6);
+        assert_eq!(bundle.libraries[1].bins[0].name, "hello");
+        assert!((bundle.libraries[1].bins[0].sounds[0].gain_db - 3.5).abs() < 1e-6);
+    }
+
+    /// A bundle stamped 1 carries v2 libraries: the importer must upgrade them
+    /// instead of accepting an empty board.
+    #[test]
+    fn a_v1_bundle_upgrades_its_libraries() {
+        let text = "{\"app\": \"sounddeck\", \"bundle\": 1, \"settings\": {}, \
+              \"libraries\": {\"version\": 2, \"libraries\": [{\"id\": 1, \"name\": \"Main\", \
+              \"sounds\": [{\"id\": 3, \"name\": \"Old\", \"path\": \"audio/old.wav\", \
+              \"hotkey\": \"Ctrl+3\", \"volume\": 0.5}]}]}}";
+        let bundle = parse(text).expect("v1 bundle imports");
+        assert_eq!(bundle.libraries[0].bins.len(), 1);
+        assert_eq!(bundle.libraries[0].bins[0].name, "Old");
+        assert_eq!(
+            bundle.libraries[0].bins[0].hotkey.as_deref(),
+            Some("Ctrl+3")
+        );
+        assert_eq!(bundle.libraries[0].bins[0].sounds[0].id, 3);
     }
 
     #[test]
     fn a_corrupt_bundle_is_rejected() {
         assert!(matches!(parse("{ not json"), Err(BundleError::Parse(_))));
-        // JSON, but not a bundle: no settings/libraries members.
-        assert!(matches!(
-            parse("{\"hello\": 1}"),
-            Err(BundleError::Parse(_))
-        ));
+        // JSON, but not a bundle: no `app` stamp at all.
+        assert_eq!(parse("{\"hello\": 1}").err(), Some(BundleError::Foreign));
+
+        // Ours, but a payload member is missing: a parse error, never an
+        // empty-board import.
+        let incomplete = format!("{{\"app\": \"sounddeck\", \"bundle\": {BUNDLE_VERSION}}}");
+        assert!(matches!(parse(&incomplete), Err(BundleError::Parse(_))));
 
         // A JSON document from another program.
         let foreign = format!(

@@ -56,9 +56,9 @@ pub(crate) fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
-fn parse<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+fn parse_with<T>(path: &Path, parse: &impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
     let text = read_text(path).ok_or_else(|| "missing".to_string())?;
-    serde_json::from_str(&text).map_err(|err| err.to_string())
+    parse(&text)
 }
 
 /// Label used in warnings; a bare file name even for an absolute path.
@@ -69,10 +69,15 @@ pub(crate) fn file_label(path: &Path) -> String {
 }
 
 /// Load a JSON file, recovering from a leftover temp file or the rolling backup.
-pub fn load_json<T: DeserializeOwned + Default>(
+///
+/// The caller supplies the parser because the libraries file has to read its
+/// version before it deserialises (a v2 document would otherwise parse as an
+/// empty v3 board). Recovery applies the same parser to every sidecar.
+pub fn load_with<T: Default>(
     path: &Path,
     label: &str,
     warnings: &mut Vec<String>,
+    parse: impl Fn(&str) -> Result<T, String>,
 ) -> T {
     let tmp = sidecar(path, "tmp");
     let bak = sidecar(path, "bak");
@@ -80,7 +85,7 @@ pub fn load_json<T: DeserializeOwned + Default>(
     let existed = path.exists() || tmp.exists() || bak.exists();
 
     if path.exists() {
-        match parse::<T>(path) {
+        match parse_with(path, &parse) {
             Ok(value) => {
                 let _ = fs::remove_file(&tmp);
                 return value;
@@ -102,7 +107,7 @@ pub fn load_json<T: DeserializeOwned + Default>(
         }
     }
 
-    if let Ok(value) = parse::<T>(&tmp) {
+    if let Ok(value) = parse_with(&tmp, &parse) {
         match fs::rename(&tmp, path) {
             Ok(()) => warnings.push(format!("{label} recovered from an interrupted save.")),
             Err(_) => {
@@ -113,7 +118,7 @@ pub fn load_json<T: DeserializeOwned + Default>(
         return value;
     }
 
-    if let Ok(value) = parse::<T>(&bak) {
+    if let Ok(value) = parse_with(&bak, &parse) {
         let restored = fs::copy(&bak, path).is_ok();
         warnings.push(if restored {
             format!("{label} restored from {}.", file_label(&bak))
@@ -130,6 +135,17 @@ pub fn load_json<T: DeserializeOwned + Default>(
         warnings.push(format!("{label} could not be recovered; using defaults."));
     }
     T::default()
+}
+
+/// Load a JSON file whose shape is fixed (settings).
+pub fn load_json<T: DeserializeOwned + Default>(
+    path: &Path,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> T {
+    load_with(path, label, warnings, |text| {
+        serde_json::from_str(text).map_err(|err| err.to_string())
+    })
 }
 
 /// Whether a file holds a JSON document at all. Only the two paths that must

@@ -748,6 +748,7 @@ impl HotkeyService {
         tray_size: u32,
         tooltip: String,
         playback: Arc<crate::playback::Playback>,
+        bins: Arc<crate::playback::bins::Bins>,
         ctx: egui::Context,
     ) -> Self {
         let (tx, rx) = unbounded();
@@ -761,12 +762,12 @@ impl HotkeyService {
             .spawn(move || {
                 #[cfg(windows)]
                 win::run(
-                    rx, event_tx, ctx, tid, tray_rgba, tray_size, tooltip, playback,
+                    rx, event_tx, ctx, tid, tray_rgba, tray_size, tooltip, playback, bins,
                 );
                 #[cfg(not(windows))]
                 {
                     let _ = (
-                        rx, event_tx, ctx, tid, tray_rgba, tray_size, tooltip, playback,
+                        rx, event_tx, ctx, tid, tray_rgba, tray_size, tooltip, playback, bins,
                     );
                 }
             });
@@ -947,6 +948,7 @@ mod win {
         tooltip: String,
         taskbar_created: u32,
         playback: Arc<crate::playback::Playback>,
+        bins: Arc<crate::playback::bins::Bins>,
         hook: Rc<RefCell<HookShared>>,
         keyboard_hook: Option<HHOOK>,
     }
@@ -983,6 +985,7 @@ mod win {
         size: u32,
         tooltip: String,
         playback: Arc<crate::playback::Playback>,
+        bins: Arc<crate::playback::bins::Bins>,
     ) {
         let _thread_id_guard = ThreadIdGuard(thread_id.clone());
         unsafe {
@@ -1033,6 +1036,7 @@ mod win {
                 tooltip,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 playback,
+                bins,
                 hook,
                 keyboard_hook: None,
             });
@@ -1212,9 +1216,11 @@ mod win {
         match msg {
             PLAY_MSG => {
                 if let Some(state) = state {
-                    let sound_id = wparam.0 as u64;
-                    state.playback.play(sound_id);
-                    state.emit(ServiceEvent::Pressed(sound_id));
+                    let bin_id = wparam.0 as u64;
+                    // The pick runs here, on the hook thread, exactly where a
+                    // single sound used to: a hotkey must never wait for a frame.
+                    state.bins.play(bin_id);
+                    state.emit(ServiceEvent::Pressed(bin_id));
                 }
                 LRESULT(0)
             }

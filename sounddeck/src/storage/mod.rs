@@ -17,7 +17,9 @@ use crate::audio::engine::clamp_gain_db;
 use crate::model::Layout;
 
 pub const SETTINGS_VERSION: u32 = 2;
-pub const LIBRARIES_VERSION: u32 = 2;
+/// v3 nests sounds inside bins: a bin owns the card, the name and the hotkey,
+/// while each sound carries its own path, volume, trim and RAM flag.
+pub const LIBRARIES_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -173,13 +175,13 @@ fn next_free_id(seen: &HashSet<u64>, from: u64) -> u64 {
         .unwrap_or(1)
 }
 
+/// One audio file inside a bin. The card, the name and the hotkey belong to the
+/// bin; a file keeps only what is about the file itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SoundConfig {
     pub id: u64,
-    pub name: String,
     pub path: String,
-    pub hotkey: Option<String>,
     pub volume: f32,
     /// Per-sound trim in dB, applied on top of `volume` (FR-5.3.17).
     pub gain_db: f32,
@@ -191,14 +193,23 @@ impl Default for SoundConfig {
     fn default() -> Self {
         Self {
             id: 0,
-            name: String::new(),
             path: String::new(),
-            hotkey: None,
             volume: 1.0,
             gain_db: 0.0,
             ram: None,
         }
     }
+}
+
+/// One triggerable bin: the card, its name and hotkey, and the files it plays.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct BinConfig {
+    pub id: u64,
+    pub name: String,
+    pub hotkey: Option<String>,
+    pub sounds: Vec<SoundConfig>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,7 +218,7 @@ impl Default for SoundConfig {
 pub struct LibraryConfig {
     pub id: u64,
     pub name: String,
-    pub sounds: Vec<SoundConfig>,
+    pub bins: Vec<BinConfig>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -224,14 +235,18 @@ impl Default for LibrariesFile {
             libraries: vec![LibraryConfig {
                 id: 1,
                 name: "Main".into(),
-                sounds: Vec::new(),
+                bins: Vec::new(),
             }],
         }
     }
 }
 
 impl LibrariesFile {
-    pub fn normalize(&mut self) {
+    /// Canonical ids, names, ranges, an empty-bin sweep and a board-wide
+    /// duplicate sweep. Returns the warnings worth showing (duplicate files that
+    /// were dropped), so the load path can log them.
+    pub fn normalize(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
         if self.version < LIBRARIES_VERSION {
             self.version = LIBRARIES_VERSION;
         }
@@ -239,7 +254,7 @@ impl LibrariesFile {
             self.libraries.push(LibraryConfig {
                 id: 1,
                 name: "Main".into(),
-                sounds: Vec::new(),
+                bins: Vec::new(),
             });
         }
 
@@ -257,35 +272,220 @@ impl LibrariesFile {
             }
         }
 
-        // Sound ids must be globally unique: playback, hotkeys and undo key on them.
-        // The first generated id is 1 so an empty board starts from 1, matching
-        // `App::next_id`.
-        let mut max_sound = 0u64;
-        for library in &self.libraries {
-            for sound in &library.sounds {
+        normalise_bin_ids(self);
+        normalise_sound_ids(self);
+        normalise_bin_fields(self);
+        drop_duplicate_paths(self, &mut warnings);
+        // A duplicate sweep can empty a bin (every file was a duplicate).
+        for library in &mut self.libraries {
+            library.bins.retain(|bin| !bin.sounds.is_empty());
+        }
+        warnings
+    }
+}
+
+/// Bins key their card, hotkey and undo entry: ids are globally unique and never
+/// zero. The first generated id is 1, matching `App::next_bin_id`.
+fn normalise_bin_ids(file: &mut LibrariesFile) {
+    let mut max_bin = 0u64;
+    for library in &file.libraries {
+        for bin in &library.bins {
+            max_bin = max_bin.max(bin.id);
+        }
+    }
+    let mut next_bin = max_bin.saturating_add(1);
+    let mut seen = HashSet::new();
+    for library in &mut file.libraries {
+        for bin in &mut library.bins {
+            if bin.id == 0 || !seen.insert(bin.id) {
+                bin.id = next_free_id(&seen, next_bin);
+                seen.insert(bin.id);
+                next_bin = next_bin.max(bin.id.saturating_add(1));
+            }
+        }
+    }
+}
+
+/// Members key playback, locks and undo, so they are globally unique too, in
+/// their own id space (a bin and its single member may share a number).
+fn normalise_sound_ids(file: &mut LibrariesFile) {
+    let mut max_sound = 0u64;
+    for library in &file.libraries {
+        for bin in &library.bins {
+            for sound in &bin.sounds {
                 max_sound = max_sound.max(sound.id);
             }
         }
-        let mut next_sound = max_sound.saturating_add(1);
-        let mut seen_sounds = HashSet::new();
-        for library in &mut self.libraries {
-            for sound in &mut library.sounds {
-                if sound.id == 0 || !seen_sounds.insert(sound.id) {
+    }
+    let mut next_sound = max_sound.saturating_add(1);
+    let mut seen = HashSet::new();
+    for library in &mut file.libraries {
+        for bin in &mut library.bins {
+            for sound in &mut bin.sounds {
+                if sound.id == 0 || !seen.insert(sound.id) {
                     // Same saturation rule as the library ids: a hand-edited
                     // `u64::MAX` plus a duplicate must not overflow the counter.
-                    sound.id = next_free_id(&seen_sounds, next_sound);
-                    seen_sounds.insert(sound.id);
+                    sound.id = next_free_id(&seen, next_sound);
+                    seen.insert(sound.id);
                     next_sound = next_sound.max(sound.id.saturating_add(1));
                 }
+            }
+        }
+    }
+}
+
+/// Names and ranges. Blank paths are dropped here because a member with no path
+/// can never play (the file itself is never created or moved).
+fn normalise_bin_fields(file: &mut LibrariesFile) {
+    for library in &mut file.libraries {
+        for bin in &mut library.bins {
+            if bin.name.trim().is_empty() {
+                bin.name = format!("Bin {}", bin.id);
+            }
+            bin.sounds.retain(|sound| !sound.path.trim().is_empty());
+            for sound in &mut bin.sounds {
                 sound.volume = finite_or(sound.volume, 1.0).clamp(0.0, 1.0);
                 // The trim range lives with the engine (FR-5.3.17); a file
                 // written before the range shrank loads at the new floor.
                 sound.gain_db = clamp_gain_db(sound.gain_db);
-                if sound.name.trim().is_empty() {
-                    sound.name = "Untitled sound".to_string();
-                }
             }
         }
+    }
+}
+
+/// A file may appear only once on the whole board (FR-5.3.2). Comparison is on
+/// the *stored string*, not the filesystem: a load must never canonicalise over
+/// a network share, and the same normalised form is what the bundle check reads.
+fn drop_duplicate_paths(file: &mut LibrariesFile, warnings: &mut Vec<String>) {
+    let mut claimed = HashSet::new();
+    let mut dropped = 0usize;
+    for library in &mut file.libraries {
+        for bin in &mut library.bins {
+            let before = bin.sounds.len();
+            bin.sounds
+                .retain(|sound| claimed.insert(normalised_path(&sound.path)));
+            dropped += before - bin.sounds.len();
+        }
+    }
+    if dropped > 0 {
+        warnings.push(format!(
+            "Dropped {dropped} duplicate sound{} from libraries.json",
+            if dropped == 1 { "" } else { "s" }
+        ));
+    }
+}
+
+/// Duplicate-detection key for a stored path: trimmed, forward slashes, lower
+/// case, because Windows paths compare case-insensitively.
+pub fn normalised_path(path: &str) -> String {
+    path.trim().replace('\\', "/").to_lowercase()
+}
+
+/// The v2 file shape: one file per card. Kept only so a 0.6.0 file upgrades.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LibrariesFileV2 {
+    version: u32,
+    libraries: Vec<LibraryV2>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LibraryV2 {
+    id: u64,
+    name: String,
+    sounds: Vec<SoundV2>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct SoundV2 {
+    id: u64,
+    name: String,
+    path: String,
+    hotkey: Option<String>,
+    volume: f32,
+    gain_db: f32,
+    ram: Option<bool>,
+}
+
+impl Default for SoundV2 {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            path: String::new(),
+            hotkey: None,
+            volume: 1.0,
+            gain_db: 0.0,
+            ram: None,
+        }
+    }
+}
+
+/// Parse the libraries file at whatever version it is, upgrading v2 in memory.
+///
+/// This is mandatory, not a nicety: every config struct is container-
+/// `#[serde(default)]` and serde ignores unknown fields, so a v2 document would
+/// deserialise into a v3 file with no bins — an empty board, silently.
+pub fn parse_libraries_text(text: &str) -> Result<LibrariesFile, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
+    parse_libraries_value(&value)
+}
+
+/// The same rule for a bundle's `libraries` member, which is already parsed.
+pub fn parse_libraries_value(value: &serde_json::Value) -> Result<LibrariesFile, String> {
+    let version = value
+        .get("version")
+        .and_then(|version| version.as_u64())
+        .unwrap_or(0);
+    // A file without a version stamp is judged by shape: only v3 libraries carry
+    // `bins`.
+    let looks_v3 = value
+        .get("libraries")
+        .and_then(|libraries| libraries.as_array())
+        .and_then(|libraries| libraries.first())
+        .map(|library| library.get("bins").is_some())
+        .unwrap_or(false);
+
+    if version >= LIBRARIES_VERSION as u64 || (version == 0 && looks_v3) {
+        serde_json::from_value(value.clone()).map_err(|err| err.to_string())
+    } else {
+        let old: LibrariesFileV2 =
+            serde_json::from_value(value.clone()).map_err(|err| err.to_string())?;
+        Ok(upgrade_v2(old))
+    }
+}
+
+/// v2 → v3: every old card becomes a one-file bin that keeps its id, name and
+/// hotkey; the file keeps its id, path, volume, trim and RAM flag.
+fn upgrade_v2(old: LibrariesFileV2) -> LibrariesFile {
+    LibrariesFile {
+        version: LIBRARIES_VERSION,
+        libraries: old
+            .libraries
+            .into_iter()
+            .map(|library| LibraryConfig {
+                id: library.id,
+                name: library.name,
+                bins: library
+                    .sounds
+                    .into_iter()
+                    .map(|sound| BinConfig {
+                        id: sound.id,
+                        name: sound.name,
+                        hotkey: sound.hotkey,
+                        sounds: vec![SoundConfig {
+                            id: sound.id,
+                            path: sound.path,
+                            volume: sound.volume,
+                            gain_db: sound.gain_db,
+                            ram: sound.ram,
+                        }],
+                    })
+                    .collect(),
+            })
+            .collect(),
     }
 }
 
@@ -327,11 +527,17 @@ pub fn load(base: &Path) -> Loaded {
     }
 
     let mut settings: Settings = io::load_json(&settings_file, "settings.json", &mut warnings);
-    let mut libraries: LibrariesFile =
-        io::load_json(&libraries_file, "libraries.json", &mut warnings);
+    // Version-aware: a 0.6.0 (v2) file upgrades in memory instead of parsing as
+    // an empty board (see `parse_libraries_text`).
+    let mut libraries: LibrariesFile = io::load_with(
+        &libraries_file,
+        "libraries.json",
+        &mut warnings,
+        parse_libraries_text,
+    );
 
     settings.normalize();
-    libraries.normalize();
+    warnings.extend(libraries.normalize());
     fix_active_library(&mut settings, &libraries.libraries);
 
     io::sweep_tmp(&dir);
@@ -407,12 +613,19 @@ mod tests {
     fn sound(id: u64, name: &str) -> SoundConfig {
         SoundConfig {
             id,
-            name: name.into(),
             path: format!("audio/{name}.wav"),
-            hotkey: None,
             volume: 1.0,
             gain_db: 0.0,
             ram: None,
+        }
+    }
+
+    fn bin(id: u64, name: &str, sounds: Vec<SoundConfig>) -> BinConfig {
+        BinConfig {
+            id,
+            name: name.into(),
+            hotkey: None,
+            sounds,
         }
     }
 
@@ -437,15 +650,19 @@ mod tests {
             LibraryConfig {
                 id: 1,
                 name: "Main".into(),
-                sounds: vec![sound(1, "airhorn")],
+                bins: vec![bin(1, "airhorn", vec![sound(1, "airhorn")])],
             },
             LibraryConfig {
                 id: 2,
                 name: "Voices".into(),
-                sounds: vec![SoundConfig {
-                    gain_db: -6.5,
-                    ..sound(2, "hello")
-                }],
+                bins: vec![bin(
+                    2,
+                    "hello",
+                    vec![SoundConfig {
+                        gain_db: -6.5,
+                        ..sound(2, "hello")
+                    }],
+                )],
             },
         ];
 
@@ -467,8 +684,8 @@ mod tests {
         assert!(loaded.settings.minimize_to_tray);
         assert!(!loaded.settings.show_gain_slider);
         assert_eq!(loaded.libraries.len(), 2);
-        assert_eq!(loaded.libraries[1].sounds[0].name, "hello");
-        assert!((loaded.libraries[1].sounds[0].gain_db + 6.5).abs() < 1e-6);
+        assert_eq!(loaded.libraries[1].bins[0].name, "hello");
+        assert!((loaded.libraries[1].bins[0].sounds[0].gain_db + 6.5).abs() < 1e-6);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     }
 
@@ -479,7 +696,7 @@ mod tests {
         let libraries = vec![LibraryConfig {
             id: 3,
             name: "Voices".into(),
-            sounds: vec![sound(9, "hello")],
+            bins: vec![bin(9, "hello", vec![sound(9, "hello")])],
         }];
         let owned = LibrariesFile {
             version: LIBRARIES_VERSION,
@@ -489,6 +706,123 @@ mod tests {
             serialize_libraries(&libraries).unwrap(),
             serde_json::to_string_pretty(&owned).unwrap()
         );
+    }
+
+    /// The trap this codebase keeps hitting: every struct is container-
+    /// `#[serde(default)]` and serde ignores unknown fields, so a 0.6.0 (v2)
+    /// document deserialises into a v3 file with no bins. The version check has
+    /// to happen before the shape.
+    #[test]
+    fn a_v2_file_upgrades_to_one_file_bins() {
+        let text = json!({
+            "version": 2,
+            "libraries": [{
+                "id": 1,
+                "name": "Main",
+                "sounds": [
+                    { "id": 7, "name": "Airhorn", "path": "audio/airhorn.wav",
+                      "hotkey": "Alt+1", "volume": 0.8, "gain_db": 2.5, "ram": true },
+                    { "id": 8, "name": "Hello", "path": "audio/hello.wav",
+                      "hotkey": null, "volume": 1.0, "gain_db": 0.0, "ram": null }
+                ]
+            }]
+        })
+        .to_string();
+
+        let mut file = parse_libraries_text(&text).expect("v2 parses");
+        file.normalize();
+        assert_eq!(file.version, LIBRARIES_VERSION);
+        assert_eq!(file.libraries[0].bins.len(), 2);
+        let first = &file.libraries[0].bins[0];
+        assert_eq!(first.id, 7);
+        assert_eq!(first.name, "Airhorn");
+        assert_eq!(first.hotkey.as_deref(), Some("Alt+1"));
+        assert_eq!(first.sounds.len(), 1);
+        assert_eq!(first.sounds[0].id, 7);
+        assert_eq!(first.sounds[0].path, "audio/airhorn.wav");
+        assert!((first.sounds[0].volume - 0.8).abs() < 1e-6);
+        assert!((first.sounds[0].gain_db - 2.5).abs() < 1e-6);
+        assert_eq!(first.sounds[0].ram, Some(true));
+    }
+
+    /// A hand-written file with no stamp is judged by shape: only v3 libraries
+    /// carry `bins`.
+    #[test]
+    fn a_v2_file_without_a_version_stamp_still_upgrades() {
+        let text = json!({
+            "libraries": [{
+                "id": 1,
+                "name": "Main",
+                "sounds": [{ "id": 3, "name": "Old", "path": "audio/old.wav" }]
+            }]
+        })
+        .to_string();
+        let file = parse_libraries_text(&text).expect("shape decides");
+        assert_eq!(file.libraries[0].bins[0].sounds[0].id, 3);
+    }
+
+    #[test]
+    fn a_v3_file_keeps_its_bins() {
+        let text = json!({
+            "version": 3,
+            "libraries": [{
+                "id": 1,
+                "name": "Main",
+                "bins": [{
+                    "id": 4, "name": "Laughs", "hotkey": "Ctrl+1",
+                    "sounds": [
+                        { "id": 4, "path": "audio/a.wav" },
+                        { "id": 9, "path": "audio/b.wav", "ram": false }
+                    ]
+                }]
+            }]
+        })
+        .to_string();
+        let file = parse_libraries_text(&text).expect("v3 parses");
+        assert_eq!(file.libraries[0].bins[0].sounds.len(), 2);
+        assert_eq!(file.libraries[0].bins[0].hotkey.as_deref(), Some("Ctrl+1"));
+    }
+
+    #[test]
+    fn duplicate_paths_are_dropped_board_wide() {
+        let mut file = LibrariesFile {
+            version: LIBRARIES_VERSION,
+            libraries: vec![LibraryConfig {
+                id: 1,
+                name: "Main".into(),
+                bins: vec![
+                    bin(1, "one", vec![sound(1, "a")]),
+                    bin(2, "two", vec![sound(2, "A")]),
+                ],
+            }],
+        };
+        // `audio/a.wav` and `audio/A.wav` are the same file on Windows.
+        file.libraries[0].bins[1].sounds[0].path = "audio/A.wav".into();
+        let warnings = file.normalize();
+        assert_eq!(
+            file.libraries[0].bins.len(),
+            1,
+            "the bin emptied by the duplicate sweep is dropped"
+        );
+        assert_eq!(file.libraries[0].bins[0].name, "one");
+        assert!(warnings.iter().any(|line| line.contains("duplicate")));
+    }
+
+    #[test]
+    fn empty_bins_and_blank_paths_are_dropped() {
+        let mut file = LibrariesFile {
+            version: LIBRARIES_VERSION,
+            libraries: vec![LibraryConfig {
+                id: 1,
+                name: "Main".into(),
+                bins: vec![
+                    bin(1, "empty", Vec::new()),
+                    bin(2, "blank", vec![SoundConfig::default()]),
+                ],
+            }],
+        };
+        file.normalize();
+        assert!(file.libraries[0].bins.is_empty());
     }
 
     #[test]
@@ -573,6 +907,80 @@ mod tests {
         assert_eq!(settings.ram_budget_mb, 64);
     }
 
+    /// Recovery is version-aware too: a `.bak` written by 0.6.0 upgrades through
+    /// the same parser as the main file.
+    #[test]
+    fn a_v2_backup_recovers_and_upgrades() {
+        let base = temp_base("v2-bak");
+        fs::create_dir_all(base.join("config")).unwrap();
+        let main = libraries_path(&base);
+        let bak = io::sidecar(&main, "bak");
+        fs::write(
+            &bak,
+            json!({
+                "version": 2,
+                "libraries": [{
+                    "id": 1,
+                    "name": "Main",
+                    "sounds": [{ "id": 5, "name": "Kept", "path": "audio/kept.wav" }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&main, "{ broken").unwrap();
+
+        let loaded = load(&base);
+        assert_eq!(loaded.libraries[0].bins.len(), 1);
+        assert_eq!(loaded.libraries[0].bins[0].name, "Kept");
+        assert_eq!(loaded.libraries[0].bins[0].sounds[0].id, 5);
+    }
+
+    /// The 0.6.0 → 0.7.0 gate, end to end: a real v2 config on disk loads as
+    /// one-file bins with no warnings and no lost hotkeys.
+    #[test]
+    fn a_real_v2_config_loads_as_bins() {
+        let base = temp_base("v2-load");
+        fs::create_dir_all(base.join("config")).unwrap();
+        fs::write(
+            libraries_path(&base),
+            json!({
+                "version": 2,
+                "libraries": [
+                    { "id": 1, "name": "Main", "sounds": [
+                        { "id": 4, "name": "Airhorn", "path": "audio/airhorn.wav",
+                          "hotkey": "Ctrl+1", "volume": 0.8, "gain_db": -3.0, "ram": true },
+                        { "id": 9, "name": "Hello", "path": "audio/hello.wav",
+                          "hotkey": null, "volume": 1.0, "gain_db": 0.0, "ram": null }
+                    ] },
+                    { "id": 2, "name": "Voices", "sounds": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(settings_path(&base), "{}").unwrap();
+
+        let loaded = load(&base);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.libraries.len(), 2);
+        let bins = &loaded.libraries[0].bins;
+        assert_eq!(bins.len(), 2);
+        assert_eq!(bins[0].name, "Airhorn");
+        assert_eq!(bins[0].hotkey.as_deref(), Some("Ctrl+1"));
+        assert_eq!(bins[0].sounds[0].path, "audio/airhorn.wav");
+        assert_eq!(bins[0].sounds[0].ram, Some(true));
+        assert!((bins[0].sounds[0].gain_db + 3.0).abs() < 1e-6);
+        assert_eq!(bins[1].name, "Hello");
+        assert!(bins[1].hotkey.is_none());
+
+        // The next save writes v3 (the `.bak` keeps the 0.6.0 file).
+        save_libraries(&libraries_path(&base), &loaded.libraries).unwrap();
+        let text = fs::read_to_string(libraries_path(&base)).unwrap();
+        assert!(text.contains("\"version\": 3"));
+        assert!(text.contains("\"bins\""));
+    }
+
     #[test]
     fn migrates_legacy_single_file() {
         let base = temp_base("migrate");
@@ -603,8 +1011,8 @@ mod tests {
         let loaded = load(&base);
         assert_eq!(loaded.libraries.len(), 2);
         // Library 99 does not exist, so Hello joins the first tab.
-        assert_eq!(loaded.libraries[0].sounds.len(), 2);
-        assert_eq!(loaded.libraries[1].sounds.len(), 0);
+        assert_eq!(loaded.libraries[0].bins.len(), 2);
+        assert_eq!(loaded.libraries[1].bins.len(), 0);
         assert_eq!(loaded.settings.active_library, 2);
         assert_eq!(loaded.settings.theme, "macchiato");
         assert_eq!(loaded.settings.layout, Layout::List);
@@ -617,7 +1025,7 @@ mod tests {
 
         // Re-loading uses the new files, not the backup.
         let again = load(&base);
-        assert_eq!(again.libraries[0].sounds.len(), 2);
+        assert_eq!(again.libraries[0].bins.len(), 2);
     }
 
     /// A legacy file beside a half-existing board is not imported: the board is
@@ -644,15 +1052,15 @@ mod tests {
             &[LibraryConfig {
                 id: 1,
                 name: "Main".into(),
-                sounds: vec![sound(1, "kept")],
+                bins: vec![bin(1, "kept", vec![sound(1, "kept")])],
             }],
         )
         .unwrap();
 
         let loaded = load(&base);
 
-        assert_eq!(loaded.libraries[0].sounds.len(), 1);
-        assert_eq!(loaded.libraries[0].sounds[0].name, "kept");
+        assert_eq!(loaded.libraries[0].bins.len(), 1);
+        assert_eq!(loaded.libraries[0].bins[0].name, "kept");
         // settings.json did not exist, so it comes from defaults, not the import.
         assert!(
             !settings_path(&base).exists(),
@@ -674,12 +1082,12 @@ mod tests {
         let first = vec![LibraryConfig {
             id: 1,
             name: "Main".into(),
-            sounds: vec![sound(1, "first")],
+            bins: vec![bin(1, "first", vec![sound(1, "first")])],
         }];
         let second = vec![LibraryConfig {
             id: 1,
             name: "Main".into(),
-            sounds: vec![sound(2, "second")],
+            bins: vec![bin(2, "second", vec![sound(2, "second")])],
         }];
         save_libraries(&libraries_path(&base), &first).unwrap();
         save_libraries(&libraries_path(&base), &second).unwrap();
@@ -687,7 +1095,7 @@ mod tests {
         fs::write(libraries_path(&base), "{ broken").unwrap();
 
         let loaded = load(&base);
-        assert_eq!(loaded.libraries[0].sounds[0].name, "first");
+        assert_eq!(loaded.libraries[0].bins[0].name, "first");
         assert!(libraries_path(&base)
             .with_file_name("libraries.json.corrupt")
             .exists());
@@ -700,7 +1108,7 @@ mod tests {
         let libraries = vec![LibraryConfig {
             id: 1,
             name: "Main".into(),
-            sounds: vec![sound(3, "three")],
+            bins: vec![bin(3, "three", vec![sound(3, "three")])],
         }];
         save_libraries(&libraries_path(&base), &libraries).unwrap();
         let main = libraries_path(&base);
@@ -709,7 +1117,7 @@ mod tests {
         fs::remove_file(&main).unwrap();
 
         let loaded = load(&base);
-        assert_eq!(loaded.libraries[0].sounds[0].name, "three");
+        assert_eq!(loaded.libraries[0].bins[0].name, "three");
         assert!(main.exists());
         assert!(!tmp.exists());
     }
@@ -742,23 +1150,25 @@ mod tests {
                 LibraryConfig {
                     id: 0,
                     name: String::new(),
-                    sounds: vec![
-                        SoundConfig {
+                    bins: vec![
+                        BinConfig {
                             id: 0,
                             name: String::new(),
-                            ..Default::default()
+                            hotkey: None,
+                            sounds: vec![sound(0, "first"), sound(0, "second")],
                         },
-                        SoundConfig {
+                        BinConfig {
                             id: 0,
                             name: "dup".into(),
-                            ..Default::default()
+                            hotkey: None,
+                            sounds: vec![sound(0, "third")],
                         },
                     ],
                 },
                 LibraryConfig {
                     id: 0,
                     name: "Second".into(),
-                    sounds: Vec::new(),
+                    bins: Vec::new(),
                 },
             ],
         };
@@ -766,22 +1176,20 @@ mod tests {
 
         assert_eq!(file.libraries.len(), 2);
         assert_ne!(file.libraries[0].id, file.libraries[1].id);
-        assert_ne!(
-            file.libraries[0].sounds[0].id,
-            file.libraries[0].sounds[1].id
-        );
+        let bins = &file.libraries[0].bins;
+        assert_eq!(bins.len(), 2);
+        assert_ne!(bins[0].id, bins[1].id);
+        assert_ne!(bins[0].sounds[0].id, bins[0].sounds[1].id);
         assert!(!file.libraries[0].name.is_empty());
-        assert!(!file.libraries[0].sounds[0].name.is_empty());
+        assert!(!bins[0].name.is_empty());
     }
 
-    /// The trim is a sound field like any other: defaulted on old files, clamped
+    /// The trim is a member field like any other: defaulted on old files, clamped
     /// on load, and written back through the same struct serde already handles.
     #[test]
     fn a_sound_trim_defaults_to_unity_and_clamps_on_load() {
-        let old: SoundConfig = serde_json::from_str(
-            "{\"id\": 1, \"name\": \"old\", \"path\": \"a.wav\", \"volume\": 0.5}",
-        )
-        .unwrap();
+        let old: SoundConfig =
+            serde_json::from_str("{\"id\": 1, \"path\": \"a.wav\", \"volume\": 0.5}").unwrap();
         assert_eq!(old.gain_db, 0.0, "a file from before the feature is unity");
 
         let mut file = LibrariesFile {
@@ -789,33 +1197,37 @@ mod tests {
             libraries: vec![LibraryConfig {
                 id: 1,
                 name: "Main".into(),
-                sounds: vec![
-                    SoundConfig {
-                        gain_db: 30.0,
-                        ..sound(1, "loud")
-                    },
-                    SoundConfig {
-                        gain_db: -90.0,
-                        ..sound(2, "quiet")
-                    },
-                    SoundConfig {
-                        gain_db: -20.0,
-                        ..sound(3, "old-floor")
-                    },
-                    SoundConfig {
-                        gain_db: f32::NAN,
-                        ..sound(4, "nan")
-                    },
-                    SoundConfig {
-                        gain_db: -7.5,
-                        ..sound(5, "kept")
-                    },
-                ],
+                bins: vec![bin(
+                    1,
+                    "loudness",
+                    vec![
+                        SoundConfig {
+                            gain_db: 30.0,
+                            ..sound(1, "loud")
+                        },
+                        SoundConfig {
+                            gain_db: -90.0,
+                            ..sound(2, "quiet")
+                        },
+                        SoundConfig {
+                            gain_db: -20.0,
+                            ..sound(3, "old-floor")
+                        },
+                        SoundConfig {
+                            gain_db: f32::NAN,
+                            ..sound(4, "nan")
+                        },
+                        SoundConfig {
+                            gain_db: -7.5,
+                            ..sound(5, "kept")
+                        },
+                    ],
+                )],
             }],
         };
         file.normalize();
 
-        let sounds = &file.libraries[0].sounds;
+        let sounds = &file.libraries[0].bins[0].sounds;
         assert_eq!(sounds[0].gain_db, 12.0);
         assert_eq!(sounds[1].gain_db, -12.0, "the floor is -12 dB now");
         assert_eq!(
@@ -828,15 +1240,21 @@ mod tests {
 
     #[test]
     fn generated_sound_ids_should_start_at_one() {
-        // Ids are generated in document order, so the first missing id is the
-        // first slot: an empty board must not start at 2.
+        // Member ids are generated in document order and share their own space:
+        // an empty board must not start at 2.
         let mut file = LibrariesFile::default();
-        file.libraries[0].sounds.push(SoundConfig::default());
-        file.libraries[0].sounds.push(SoundConfig::default());
+        file.libraries[0].bins.push(BinConfig {
+            id: 0,
+            name: "empty".into(),
+            hotkey: None,
+            sounds: vec![sound(0, "a"), sound(0, "b")],
+        });
         file.normalize();
 
-        assert_eq!(file.libraries[0].sounds[0].id, 1);
-        assert_eq!(file.libraries[0].sounds[1].id, 2);
+        let bin = &file.libraries[0].bins[0];
+        assert_eq!(bin.id, 1);
+        assert_eq!(bin.sounds[0].id, 1);
+        assert_eq!(bin.sounds[1].id, 2, "member ids have their own counter");
     }
 
     #[test]
@@ -847,24 +1265,23 @@ mod tests {
                 LibraryConfig {
                     id: 1,
                     name: "Main".into(),
-                    sounds: vec![sound(4, "four"), SoundConfig::default()],
+                    bins: vec![bin(4, "four", vec![sound(4, "four"), sound(0, "five")])],
                 },
                 LibraryConfig {
                     id: 2,
                     name: "Other".into(),
-                    sounds: vec![SoundConfig {
-                        id: 4,
-                        name: "dup".into(),
-                        ..Default::default()
-                    }],
+                    bins: vec![bin(5, "dup", vec![sound(4, "dup")])],
                 },
             ],
         };
         file.normalize();
 
-        assert_eq!(file.libraries[0].sounds[0].id, 4);
-        assert_eq!(file.libraries[0].sounds[1].id, 5);
-        assert_eq!(file.libraries[1].sounds[0].id, 6);
+        assert_eq!(file.libraries[0].bins[0].sounds[0].id, 4);
+        assert_eq!(file.libraries[0].bins[0].sounds[1].id, 5);
+        assert_eq!(file.libraries[1].bins[0].sounds[0].id, 6);
+        // Bins have their own space: the ids above are 4 and 5 and stay.
+        assert_eq!(file.libraries[0].bins[0].id, 4);
+        assert_eq!(file.libraries[1].bins[0].id, 5);
     }
 
     #[test]
@@ -877,17 +1294,17 @@ mod tests {
                 LibraryConfig {
                     id: u64::MAX,
                     name: "Max".into(),
-                    sounds: Vec::new(),
+                    bins: Vec::new(),
                 },
                 LibraryConfig {
                     id: 0,
                     name: "Zero".into(),
-                    sounds: Vec::new(),
+                    bins: Vec::new(),
                 },
                 LibraryConfig {
                     id: u64::MAX,
                     name: "Dup".into(),
-                    sounds: Vec::new(),
+                    bins: Vec::new(),
                 },
             ],
         };
@@ -912,16 +1329,20 @@ mod tests {
                 LibraryConfig {
                     id: 1,
                     name: "Main".into(),
-                    sounds: vec![
-                        sound(u64::MAX, "max"),
-                        SoundConfig::default(),
-                        sound(u64::MAX, "dup"),
-                    ],
+                    bins: vec![bin(
+                        1,
+                        "one",
+                        vec![
+                            sound(u64::MAX, "max"),
+                            sound(0, "zero"),
+                            sound(u64::MAX, "dup"),
+                        ],
+                    )],
                 },
                 LibraryConfig {
                     id: 2,
                     name: "Other".into(),
-                    sounds: vec![SoundConfig::default(), sound(1, "one")],
+                    bins: vec![bin(2, "two", vec![sound(0, "other"), sound(1, "one")])],
                 },
             ],
         };
@@ -930,11 +1351,12 @@ mod tests {
         let ids: Vec<u64> = file
             .libraries
             .iter()
-            .flat_map(|library| library.sounds.iter().map(|sound| sound.id))
+            .flat_map(|library| library.bins.iter())
+            .flat_map(|bin| bin.sounds.iter().map(|sound| sound.id))
             .collect();
         assert_eq!(ids.len(), 5);
         assert_eq!(ids[0], u64::MAX, "existing ids are preserved");
-        assert!(!ids.contains(&0), "no sound keeps the reserved zero id");
+        assert!(!ids.contains(&0), "no member keeps the reserved zero id");
         let unique: std::collections::HashSet<u64> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "ids collide: {ids:?}");
         assert!(
@@ -1072,7 +1494,7 @@ mod tests {
         let libraries = vec![LibraryConfig {
             id: 9,
             name: "Keep".into(),
-            sounds: vec![sound(9, "nine")],
+            bins: vec![bin(9, "nine", vec![sound(9, "nine")])],
         }];
         let before = serialize_libraries(&libraries).unwrap();
         settings.reset_all();

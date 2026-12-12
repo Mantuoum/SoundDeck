@@ -25,6 +25,7 @@ use crate::model::{
     self, display_name, format_bytes, format_duration, is_supported_file, Layout as SoundLayout,
     APP_NAME, SUPPORTED_EXTENSIONS,
 };
+use crate::playback::bins::{BinEvent, BinRuntime, Bins, MemberState};
 use crate::playback::policy;
 use crate::playback::{Playback, PlaybackEvent, SoundInfo};
 use crate::stats;
@@ -262,26 +263,41 @@ impl SettingsTab {
     }
 }
 
+/// One audio file inside a bin. The card, the name and the hotkey belong to the
+/// bin; a file keeps its own level, trim and preload flag. Its display name is
+/// the file stem, derived from the path and never stored.
 pub struct Sound {
     pub id: u64,
     pub name: String,
     pub path: PathBuf,
-    pub hotkey: Option<Hotkey>,
     pub volume: f32,
     /// Per-sound trim in dB on top of `volume`, −12..=+12 (FR-5.3.17).
     pub gain_db: f32,
-    /// Only meaningful for sounds with a hotkey. Everything else always plays
-    /// from disk.
+    /// Only meaningful inside a bin that has a hotkey: everything else always
+    /// plays from disk.
     pub ram: bool,
-    pub library_id: u64,
-    /// Lower-cased name + file name, built once so search never re-allocates.
-    pub search_key: String,
-    /// Hotkey pill text, built with the other cached labels so painting never
-    /// formats it; `None` until the sound has a binding.
-    pub hotkey_label: Option<String>,
     /// Path as the card tooltip and the activity log show it.
     pub path_label: String,
+}
+
+/// The triggerable unit: a card that owns a name and a hotkey and plays one of
+/// its members per press, never the same one twice in a row.
+pub struct Bin {
+    pub id: u64,
+    pub name: String,
+    pub hotkey: Option<Hotkey>,
+    pub library_id: u64,
+    pub members: Vec<Sound>,
+    /// Lower-cased name + every member's file name, built once so search never
+    /// re-allocates.
+    pub search_key: String,
+    /// Hotkey pill text, built with the other cached labels so painting never
+    /// formats it; `None` until the bin has a binding.
+    pub hotkey_label: Option<String>,
     pub flash_until: Option<Instant>,
+    /// The member this bin started most recently; drives the progress line and
+    /// Stop.
+    pub playing_member: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -339,7 +355,7 @@ fn record_status(statuses: &mut VecDeque<StatusEntry>, kind: StatusKind, text: S
 
 #[derive(Clone, Copy)]
 enum CaptureTarget {
-    Sound(u64),
+    Bin(u64),
     StopAll,
 }
 
@@ -354,25 +370,25 @@ struct RenameState {
     focus: bool,
 }
 
-/// Open per-sound trim dialog. `db` is the pending value: the slider and the
-/// numeric field both write it, and nothing reaches the sound until OK
+/// Open per-file trim dialog. `db` is the pending value: the slider and the
+/// numeric field both write it, and nothing reaches the file until OK
 /// (FR-5.3.17). `text` is the field's buffer, which may hold what the user is
 /// typing — including something that is not a number yet.
 struct GainState {
-    sound_id: u64,
+    member_id: u64,
     db: f32,
     text: String,
     focus: bool,
 }
 
 impl GainState {
-    fn new(sound_id: u64, gain_db: f32) -> Self {
+    fn new(member_id: u64, gain_db: f32) -> Self {
         // Snapped on open, so the dialog shows exactly the value OK would
         // commit: a hand-edited trim (off the step grid) is normalised on sight
         // rather than changing silently when the user presses OK.
         let db = snap_gain_db(gain_db);
         Self {
-            sound_id,
+            member_id,
             db,
             text: format_gain_db(db),
             focus: true,
@@ -398,7 +414,7 @@ impl GainState {
 
 #[derive(Clone, Copy)]
 enum RenameTarget {
-    Sound(u64),
+    Bin(u64),
     Library(u64),
 }
 
@@ -406,7 +422,7 @@ struct DragState {
     /// The whole dragged block, in selection order. One card drags alone.
     ids: Vec<u64>,
     /// The card under the pointer, used for the ghost's name and pill.
-    sound_id: u64,
+    bin_id: u64,
     size: Vec2,
     name: String,
     hotkey: String,
@@ -421,9 +437,9 @@ struct Marquee {
 }
 
 struct UndoDelete {
-    /// The removed sounds with their original index in the flat sound list,
+    /// The removed bins with their original index in the flat bin list,
     /// ascending, so one Ctrl+Z restores a whole batch in place.
-    sounds: Vec<(Sound, usize)>,
+    bins: Vec<(Bin, usize)>,
 }
 
 /// The board's multi-selection: ordered ids plus the Shift+click anchor.
@@ -544,11 +560,14 @@ enum SelectMode {
 /// frames — but the allocations can be, which is all this is for.
 #[derive(Default)]
 struct BoardScratch {
-    /// Indices into `App::sounds` of the sounds the current filter shows.
+    /// Indices into `App::bins` of the bins the current filter shows.
     filtered: Vec<usize>,
-    /// Ids of those sounds, for the one playback-state query per frame.
+    /// Ids of those bins, for the one playback-state query per frame.
     ids: Vec<u64>,
-    /// Sound id -> progress bar while it plays.
+    /// Member id -> bin id for the bins on screen, so a playing voice can be
+    /// painted on its card without a scan per voice.
+    owners: HashMap<u64, u64>,
+    /// Bin id -> progress bar while one of its members plays.
     playing: HashMap<u64, Option<f32>>,
     /// Actions collected while painting, applied after the board is drawn.
     actions: Vec<Action>,
@@ -558,6 +577,7 @@ impl BoardScratch {
     fn clear(&mut self) {
         self.filtered.clear();
         self.ids.clear();
+        self.owners.clear();
         self.playing.clear();
         self.actions.clear();
     }
@@ -583,36 +603,41 @@ struct ImportState {
     /// File name for the dialog and the log, never the whole path.
     name: String,
     bundle: storage::bundle::Bundle,
+    bins: usize,
     sounds: usize,
     libraries: usize,
 }
 
 enum Action {
+    /// Bin ids: the card is the triggerable unit.
     Play(u64),
     /// Ctrl+click / Shift+click on a card: change the selection, do not play.
     Select(u64, SelectMode),
     Stop(u64),
     Remove(u64),
-    /// Remove every selected sound in one undoable batch.
+    /// Remove every selected bin in one undoable batch.
     RemoveSelected,
     Rename(u64),
     SetHotkey(u64),
     ClearHotkey(u64),
+    /// Toggle every member of a bin (the card's RAM chip).
     ToggleRam(u64),
-    MoveSound(u64, u64),
-    /// Move every selected sound to `library_id`.
+    MoveBin(u64, u64),
+    /// Move every selected bin to `library_id`.
     MoveSelected(u64),
-    Reload(u64),
-    Locate(u64),
-    ShowInExplorer(u64),
-    Volume(u64, f32),
-    /// Opens the per-sound trim dialog (FR-5.3.17).
-    SetGain(u64),
     DragStart {
         id: u64,
         size: Vec2,
     },
     DragStop,
+    /// Member ids: per-file actions from the card's one-file shortcut or the
+    /// bin editor.
+    Reload(u64),
+    Locate(u64),
+    ShowInExplorer(u64),
+    Volume(u64, f32),
+    /// Opens the per-file trim dialog (FR-5.3.17).
+    SetGain(u64),
 }
 
 /// The Playback page's readouts. Recomputing them every frame walks the whole
@@ -629,10 +654,13 @@ struct PlaybackStats {
 
 pub struct App {
     cfg: storage::Settings,
-    sounds: Vec<Sound>,
+    bins: Vec<Bin>,
     libraries: Vec<Library>,
     active_library: u64,
     playback: Arc<Playback>,
+    /// Shared with the hotkey thread: a press picks and plays there, so the bag
+    /// and the preloaded member live outside the UI.
+    bins_registry: Arc<Bins>,
     engine: Arc<Engine>,
     hotkeys: HotkeyService,
     devices: Vec<DeviceInfo>,
@@ -695,7 +723,10 @@ pub struct App {
     explorer_rx: Receiver<String>,
     undo: Option<UndoDelete>,
     last_dir: Option<PathBuf>,
-    next_id: u64,
+    /// Next ids for new bins and new members. Two spaces, both seeded past
+    /// everything on the board.
+    next_bin_id: u64,
+    next_member_id: u64,
     /// When the current page (tab / layout) started fading in.
     page_fade: Instant,
     /// When the settings modal was opened, used for the backdrop/rise tween.
@@ -780,7 +811,7 @@ impl App {
             }
             None => None,
         };
-        let (libraries, sounds, board_warnings) =
+        let (libraries, bins, board_warnings) =
             build_board(&stored_libraries, cfg.preload_hotkey_sounds);
         for warning in board_warnings {
             push_status(StatusKind::Warning, warning);
@@ -803,7 +834,7 @@ impl App {
         let playback = Arc::new(Playback::new(engine.clone()));
         playback.set_caps(caps_from_settings(&cfg));
 
-        register_sounds(&playback, &sounds);
+        register_members(&playback, &bins);
 
         let devices_result = wasapi::list_devices();
         let mut devices = Vec::new();
@@ -850,21 +881,25 @@ impl App {
         let icon_rgba = icon::decode_png(include_bytes!("../assets/icon.png"))
             .unwrap_or_else(|_| (vec![0, 0, 0, 255], 1, 1));
         let tray_icon = icon::resize_rgba(&icon_rgba.0, icon_rgba.1, icon_rgba.2, 32);
+        // The pick must be reachable from the hook thread, exactly like playback.
+        let bins_registry = Arc::new(Bins::new(playback.clone()));
         let hotkeys = HotkeyService::start(
             tray_icon,
             32,
-            format!("{APP_NAME} - {} sounds", sounds.len()),
+            format!("{APP_NAME} - {} bins", bins.len()),
             playback.clone(),
+            bins_registry.clone(),
             cc.egui_ctx.clone(),
         );
 
         let (explorer_tx, explorer_rx) = unbounded();
         let mut app = Self {
             cfg,
-            sounds,
+            bins,
             libraries,
             active_library,
             playback,
+            bins_registry,
             engine,
             hotkeys,
             devices,
@@ -903,7 +938,8 @@ impl App {
             explorer_rx,
             undo: None,
             last_dir: None,
-            next_id: 1,
+            next_bin_id: 1,
+            next_member_id: 1,
             // Starts long finished so the first frame is fully opaque.
             page_fade: since(10),
             settings_opened: since(10),
@@ -931,7 +967,15 @@ impl App {
         app.last_settings_json = storage::serialize_settings(&app.cfg).unwrap_or_default();
         let libraries = app.storage_libraries();
         app.last_libraries_json = storage::serialize_libraries(&libraries).unwrap_or_default();
-        app.next_id = app.sounds.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        app.next_bin_id = app.bins.iter().map(|bin| bin.id).max().unwrap_or(0) + 1;
+        app.next_member_id = app
+            .bins
+            .iter()
+            .flat_map(|bin| bin.members.iter())
+            .map(|member| member.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
 
         app.sync_active_library();
         app.log(StatusKind::Info, "Ready");
@@ -954,7 +998,7 @@ impl App {
                     verbose,
                 } => {
                     if verbose {
-                        let label = self.sound_name(id);
+                        let label = self.owner_name(id);
                         self.log(
                             StatusKind::Success,
                             format!(
@@ -970,16 +1014,23 @@ impl App {
                     message,
                     missing,
                 } => {
-                    let label = self.sound_name(id);
+                    let label = self.owner_name(id);
                     let text = if missing {
                         format!("File missing for \"{label}\": {message}")
                     } else {
                         format!("Could not load \"{label}\": {message}")
                     };
                     self.log(StatusKind::Error, text);
+                    if missing {
+                        // The bag must stop offering a file that is gone.
+                        if let Some(bin) = self.bin_of_member(id) {
+                            let bin_id = bin.id;
+                            self.bins_registry.mark_missing(bin_id, id);
+                        }
+                    }
                 }
                 PlaybackEvent::Refused { id, reason } => {
-                    let label = self.sound_name(id);
+                    let label = self.owner_name(id);
                     // `Sound::ram` is the user's stored preference and the card
                     // already shows the refusal (`ram_chip`); flipping it here
                     // would silently rewrite the setting.
@@ -1037,10 +1088,9 @@ impl App {
                 }
                 ServiceEvent::Pressed(id) => {
                     #[cfg(debug_assertions)]
-                    eprintln!("[hotkey] pressed sound {id}");
-                    if let Some(sound) = self.sounds.iter_mut().find(|s| s.id == id) {
-                        sound.flash_until = Some(Instant::now() + Duration::from_millis(420));
-                    }
+                    eprintln!("[hotkey] pressed bin {id}");
+                    // The pick and its flash arrive on the bin event channel, for
+                    // clicks and hotkeys alike; this only wakes the frame.
                     ctx.request_repaint();
                 }
                 ServiceEvent::Tray(command) => {
@@ -1071,6 +1121,26 @@ impl App {
         while let Ok(message) = self.explorer_rx.try_recv() {
             self.log(StatusKind::Warning, message);
             ctx.request_repaint();
+        }
+
+        // The pick registry reports every trigger here, whichever thread made it.
+        while let Some(event) = self.bins_registry.try_recv() {
+            match event {
+                BinEvent::Played { bin, member } => {
+                    if let Some(entry) = self.bins.iter_mut().find(|entry| entry.id == bin) {
+                        entry.flash_until = Some(Instant::now() + Duration::from_millis(420));
+                        entry.playing_member = Some(member);
+                    }
+                    ctx.request_repaint();
+                }
+                BinEvent::Empty { bin } => {
+                    let label = self.bin_name(bin);
+                    self.log(
+                        StatusKind::Warning,
+                        format!("\"{label}\" has no available sounds"),
+                    );
+                }
+            }
         }
     }
 
@@ -1177,71 +1247,63 @@ impl App {
         }
         for action in actions.drain(..) {
             match action {
-                Action::Play(id) => self.play_sound(id),
-                Action::Select(id, mode) => self.select_sound(id, mode),
-                Action::Stop(id) => {
-                    self.playback.stop_sound(id);
-                }
-                Action::Remove(id) => self.remove_sounds(&[id]),
+                Action::Play(id) => self.play_bin(id),
+                Action::Select(id, mode) => self.select_bin(id, mode),
+                Action::Stop(id) => self.stop_bin(id),
+                Action::Remove(id) => self.remove_bins(&[id]),
                 Action::RemoveSelected => {
                     let ids = self.selection.ids.clone();
-                    self.remove_sounds(&ids);
+                    self.remove_bins(&ids);
                 }
                 Action::Rename(id) => {
-                    if let Some(sound) = self.sounds.iter().find(|s| s.id == id) {
+                    if let Some(bin) = self.bins.iter().find(|bin| bin.id == id) {
                         self.renaming = Some(RenameState {
-                            target: RenameTarget::Sound(id),
-                            buffer: sound.name.clone(),
+                            target: RenameTarget::Bin(id),
+                            buffer: bin.name.clone(),
                             focus: true,
                         });
                     }
                 }
                 Action::SetHotkey(id) => {
-                    if let Some(sound) = self.sounds.iter().find(|s| s.id == id) {
+                    if let Some(bin) = self.bins.iter().find(|bin| bin.id == id) {
                         self.capture = Some(CaptureState {
-                            target: CaptureTarget::Sound(id),
-                            current: sound.hotkey,
+                            target: CaptureTarget::Bin(id),
+                            current: bin.hotkey,
                         });
                     }
                 }
                 Action::ClearHotkey(id) => {
-                    if self.clear_sound_hotkey(id).is_some() {
+                    if self.clear_bin_hotkey(id).is_some() {
                         self.sync_active_library();
                         self.mark_dirty();
                     }
                 }
-                Action::ToggleRam(id) => self.toggle_sound_ram(id),
-                Action::MoveSound(id, library_id) => {
-                    self.move_sound_to_library(id, library_id);
+                Action::ToggleRam(id) => self.toggle_bin_ram(id),
+                Action::MoveBin(id, library_id) => {
+                    self.move_bins_to_library(&[id], library_id);
                 }
                 Action::MoveSelected(library_id) => {
                     let ids = self.selection.ids.clone();
-                    self.move_sounds_to_library(&ids, library_id);
+                    self.move_bins_to_library(&ids, library_id);
                 }
                 Action::Reload(id) => {
                     self.playback.reload(id, true);
                 }
-                Action::Locate(id) => self.locate_sound(id),
+                Action::Locate(id) => self.locate_member(id),
                 Action::ShowInExplorer(id) => {
-                    if let Some(sound) = self.sounds.iter().find(|s| s.id == id) {
-                        self.show_in_explorer(sound.name.clone(), sound.path.clone());
+                    if let Some((name, path)) = self.member_name_path(id) {
+                        self.show_in_explorer(name, path);
                     }
                 }
-                Action::Volume(id, volume) => {
-                    if let Some(sound) = self.sounds.iter_mut().find(|s| s.id == id) {
-                        sound.volume = volume.clamp(0.0, 1.0);
-                        self.playback.set_volume(id, sound.volume);
-                        self.mark_dirty();
-                    }
-                }
+                Action::Volume(id, volume) => self.set_member_volume(id, volume),
                 Action::SetGain(id) => {
-                    if let Some(sound) = self.sounds.iter().find(|s| s.id == id) {
-                        self.gaining = Some(GainState::new(id, sound.gain_db));
+                    if let Some(member) = self.member(id) {
+                        self.gaining = Some(GainState::new(id, member.gain_db));
                     }
                 }
                 Action::DragStart { id, size } => {
                     if self.search.trim().is_empty() {
-                        if let Some(sound) = self.sounds.iter().find(|s| s.id == id) {
+                        if let Some(bin) = self.bins.iter().find(|bin| bin.id == id) {
                             // Dragging a selected card drags the whole selection;
                             // dragging another card picks it first.
                             if !self.selection.contains(id) {
@@ -1250,10 +1312,10 @@ impl App {
                             let ids = self.selection.ids.clone();
                             self.drag = Some(DragState {
                                 ids,
-                                sound_id: id,
+                                bin_id: id,
                                 size,
-                                name: sound.name.clone(),
-                                hotkey: sound.hotkey.map(|h| h.label()).unwrap_or_default(),
+                                name: bin.name.clone(),
+                                hotkey: bin.hotkey.map(|h| h.label()).unwrap_or_default(),
                             });
                         }
                     }
@@ -1263,7 +1325,7 @@ impl App {
                         let pointer = ctx.input(|i| i.pointer.interact_pos());
                         if let Some(pointer) = pointer {
                             // Rects carry ids, so a list that shifted since the
-                            // drag started still resolves to the right sound.
+                            // drag started still resolves to the right bin.
                             match drop_landing(
                                 &self.tab_rects,
                                 &self.card_rects,
@@ -1272,10 +1334,10 @@ impl App {
                             ) {
                                 // A tab is the context menu's "Move to" (B11).
                                 Some(DropLanding::Library(library_id)) => {
-                                    self.move_sounds_to_library(&drag.ids, library_id);
+                                    self.move_bins_to_library(&drag.ids, library_id);
                                 }
-                                Some(DropLanding::Sound(target)) => {
-                                    self.reorder_sounds(&drag.ids, target);
+                                Some(DropLanding::Bin(target)) => {
+                                    self.reorder_bins(&drag.ids, target);
                                 }
                                 None => {}
                             }
@@ -1287,17 +1349,30 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// The one write path for a sound's trim: clamp, hand the new product to a
+    /// The one write path for a member's trim: clamp, hand the new product to a
     /// sounding voice, schedule the save. The dialog only supplies a dB value —
     /// the conversion stays in `engine::effective_gain` (FR-5.3.17).
-    fn set_sound_gain(&mut self, id: u64, gain_db: f32) {
-        let Some(sound) = self.sounds.iter_mut().find(|s| s.id == id) else {
+    fn set_member_gain(&mut self, id: u64, gain_db: f32) {
+        let Some(member) = self.member_mut(id) else {
             return;
         };
-        sound.gain_db = clamp_gain_db(gain_db);
+        member.gain_db = clamp_gain_db(gain_db);
+        let gain_db = member.gain_db;
         // Same live path as a volume move: a sounding voice takes the new
         // product immediately.
-        self.playback.set_gain(id, sound.gain_db);
+        self.playback.set_gain(id, gain_db);
+        self.mark_dirty();
+    }
+
+    /// The one write path for a member's level, shared by the card's volume bar
+    /// and the bin editor.
+    fn set_member_volume(&mut self, id: u64, volume: f32) {
+        let Some(member) = self.member_mut(id) else {
+            return;
+        };
+        member.volume = volume.clamp(0.0, 1.0);
+        let volume = member.volume;
+        self.playback.set_volume(id, volume);
         self.mark_dirty();
     }
 
@@ -1338,33 +1413,44 @@ impl App {
         }
     }
 
-    fn play_sound(&mut self, id: u64) {
+    fn play_bin(&mut self, id: u64) {
         self.selection.set_single(id);
-        self.play_focused(id);
+        self.trigger_bin(id);
     }
 
-    /// The play half of `play_sound`, for a trigger that must leave the selection
-    /// alone (Space plays the focused sound without collapsing a multi-selection).
-    fn play_focused(&mut self, id: u64) {
-        if self.playback.info(id).missing {
-            self.log_missing_sound(id);
+    /// The play half of `play_bin`, for a trigger that must leave the selection
+    /// alone (Space plays the focused bin without collapsing a multi-selection).
+    fn play_bin_focused(&mut self, id: u64) {
+        self.trigger_bin(id);
+    }
+
+    /// One trigger path for clicks and Space. The registry owns the pick, the
+    /// play and the preload; its event flashes the card and records the member
+    /// the next time the frame polls.
+    fn trigger_bin(&mut self, id: u64) {
+        self.bins_registry.play(id);
+    }
+
+    /// Stop whichever member of the bin is sounding. A card's Stop is a bin
+    /// action even though the voice belongs to one file.
+    fn stop_bin(&mut self, id: u64) {
+        let Some(bin) = self.bins.iter().find(|bin| bin.id == id) else {
             return;
+        };
+        match bin.playing_member {
+            Some(member) => self.playback.stop_sound(member),
+            // No recorded pick (a restart, an import): stop every member, which
+            // is still the one sounding because playback is exclusive.
+            None => {
+                for member in &bin.members {
+                    self.playback.stop_sound(member.id);
+                }
+            }
         }
-        self.playback.play(id);
-    }
-
-    /// A missing file is reported, never silently played and never a surprise
-    /// file dialog: relinking is an explicit menu action (FR-5.3.6).
-    fn log_missing_sound(&mut self, id: u64) {
-        let label = self.sound_name(id);
-        self.log(
-            StatusKind::Error,
-            format!("\"{label}\": file missing - right-click > Locate"),
-        );
     }
 
     /// Ctrl/Shift+click: change the selection without playing.
-    fn select_sound(&mut self, id: u64, mode: SelectMode) {
+    fn select_bin(&mut self, id: u64, mode: SelectMode) {
         match mode {
             SelectMode::Single => self.selection.set_single(id),
             SelectMode::Toggle => self.selection.toggle(id),
@@ -1374,21 +1460,21 @@ impl App {
                     .board_scratch
                     .filtered
                     .iter()
-                    .filter_map(|index| self.sounds.get(*index))
-                    .map(|sound| sound.id)
+                    .filter_map(|index| self.bins.get(*index))
+                    .map(|bin| bin.id)
                     .collect();
                 self.selection.select_range(&order, id);
             }
         }
     }
 
-    /// Remove one or more sounds as one undoable batch.
-    fn remove_sounds(&mut self, ids: &[u64]) {
+    /// Remove one or more bins as one undoable batch (files stay on disk).
+    fn remove_bins(&mut self, ids: &[u64]) {
         let mut indices: Vec<usize> = self
-            .sounds
+            .bins
             .iter()
             .enumerate()
-            .filter(|(_, sound)| ids.contains(&sound.id))
+            .filter(|(_, bin)| ids.contains(&bin.id))
             .map(|(index, _)| index)
             .collect();
         if indices.is_empty() {
@@ -1396,29 +1482,37 @@ impl App {
         }
         indices.sort_unstable();
 
-        let mut removed: Vec<(Sound, usize)> = Vec::with_capacity(indices.len());
+        let mut removed: Vec<(Bin, usize)> = Vec::with_capacity(indices.len());
         // Remove from the highest index down, so earlier indices stay valid.
         for &index in indices.iter().rev() {
-            let sound = self.sounds.remove(index);
-            self.playback.remove(sound.id);
-            removed.push((sound, index));
+            let bin = self.bins.remove(index);
+            for member in &bin.members {
+                self.playback.remove(member.id);
+            }
+            removed.push((bin, index));
         }
         // The undo record is ascending by original index.
         removed.reverse();
-        let count = removed.len();
-        let label = if count == 1 {
-            format!("\"{}\"", removed[0].0.name)
+        let bins = removed.len();
+        let members: usize = removed.iter().map(|(bin, _)| bin.members.len()).sum();
+        let label = if bins == 1 {
+            format!(
+                "\"{}\" ({} sound{})",
+                removed[0].0.name,
+                members,
+                if members == 1 { "" } else { "s" }
+            )
         } else {
-            format!("{count} sounds")
+            format!("{bins} bins ({members} sounds)")
         };
 
         self.selection.remove_ids(ids);
-        self.undo = Some(UndoDelete { sounds: removed });
-        self.sync_hotkeys();
+        self.undo = Some(UndoDelete { bins: removed });
+        self.sync_active_library();
         self.mark_dirty();
         self.log(
             StatusKind::Warning,
-            format!("Removed {label} - Ctrl+Z to undo"),
+            format!("Deleted {label} - Ctrl+Z to undo"),
         );
     }
 
@@ -1427,7 +1521,7 @@ impl App {
             self.log(StatusKind::Info, "Nothing to undo");
             return;
         };
-        let ids = restore_sounds(&mut self.sounds, &self.playback, undo);
+        let ids = restore_bins(&mut self.bins, &self.playback, undo);
         if let Some(first) = ids.first() {
             self.selection.set_single(*first);
         }
@@ -1436,13 +1530,10 @@ impl App {
         if ids.len() == 1 {
             self.log(
                 StatusKind::Success,
-                format!("Restored \"{}\"", self.sound_name(ids[0])),
+                format!("Restored \"{}\"", self.bin_name(ids[0])),
             );
         } else {
-            self.log(
-                StatusKind::Success,
-                format!("Restored {} sounds", ids.len()),
-            );
+            self.log(StatusKind::Success, format!("Restored {} bins", ids.len()));
         }
     }
 
@@ -1453,8 +1544,8 @@ impl App {
             .set_title("Add sounds to SoundDeck");
         if let Some(dir) = self.last_dir.clone() {
             dialog = dialog.set_directory(dir);
-        } else if let Some(sound) = self.sounds.last() {
-            if let Some(parent) = sound.path.parent() {
+        } else if let Some(bin) = self.bins.last() {
+            if let Some(parent) = bin.members.first().and_then(|member| member.path.parent()) {
                 dialog = dialog.set_directory(parent);
             }
         }
@@ -1564,24 +1655,24 @@ impl App {
         self.mark_dirty();
     }
 
-    fn locate_sound(&mut self, id: u64) {
-        let Some(sound) = self.sounds.iter().find(|s| s.id == id) else {
+    fn locate_member(&mut self, id: u64) {
+        let Some(member) = self.member(id) else {
             return;
         };
         let mut dialog = rfd::FileDialog::new()
             .add_filter("Audio files", SUPPORTED_EXTENSIONS)
             .set_title("Locate sound file");
-        if let Some(parent) = sound.path.parent() {
+        if let Some(parent) = member.path.parent() {
             if parent.exists() {
                 dialog = dialog.set_directory(parent);
             }
         }
         if let Some(path) = dialog.pick_file() {
-            self.relink_sound(id, path);
+            self.relink_member(id, path);
         }
     }
 
-    fn relink_sound(&mut self, id: u64, path: PathBuf) {
+    fn relink_member(&mut self, id: u64, path: PathBuf) {
         if !is_supported_file(&path) {
             self.log(
                 StatusKind::Error,
@@ -1589,17 +1680,35 @@ impl App {
             );
             return;
         }
-        if let Some(sound) = self.sounds.iter_mut().find(|s| s.id == id) {
-            sound.path = path.clone();
-            // Search matches the name and the *file* name; a relink must not keep
-            // the old path's key (or the old tooltip).
-            sound.refresh_labels();
+        // A relink is still a board-wide claim: the same file may not appear in
+        // two bins.
+        if self.path_claimed_except(id, &path) {
+            self.log(
+                StatusKind::Warning,
+                format!("{} is already on the board", storage::io::file_label(&path)),
+            );
+            return;
+        }
+        let name = display_name(&path);
+        if let Some(bin) = self
+            .bins
+            .iter_mut()
+            .find(|bin| bin.members.iter().any(|member| member.id == id))
+        {
+            if let Some(member) = bin.members.iter_mut().find(|member| member.id == id) {
+                member.path = path.clone();
+                member.name = name.clone();
+                member.refresh_labels();
+            }
+            bin.refresh_labels();
         }
         self.playback.set_path(id, path.clone(), true);
+        // The file may have come back: let the registry see it as present.
+        self.refresh_bins();
         self.mark_dirty();
         self.log(
             StatusKind::Success,
-            format!("\"{}\" linked to {}", self.sound_name(id), path.display()),
+            format!("\"{name}\" linked to {}", path.display()),
         );
     }
 
@@ -1628,16 +1737,19 @@ impl App {
             }
         }
 
-        // One canonical key per sound already on the board, then one per
+        // One canonical key per file already on the board, then one per
         // candidate: the naive loop re-canonicalized every existing path once
         // per dropped file, which is O(files x library) syscalls.
         let mut claimed: HashSet<String> = self
-            .sounds
+            .bins
             .iter()
-            .map(|sound| canonical_key(&sound.path))
+            .flat_map(|bin| bin.members.iter())
+            .map(|member| canonical_key(&member.path))
             .collect();
-        // One running id for the whole batch instead of a full scan per file.
-        let mut next_id = free_sound_id(&self.sounds, self.next_id);
+        // One running id counter for the whole batch instead of a full scan per
+        // file; each new file becomes its own one-file bin.
+        let mut next_bin = free_bin_id(&self.bins, self.next_bin_id);
+        let mut next_member = free_member_id(&self.bins, self.next_member_id);
 
         for path in expanded {
             if !path.is_file() || !is_supported_file(&path) {
@@ -1649,33 +1761,41 @@ impl App {
                 continue;
             }
 
-            let id = next_id;
-            next_id += 1;
-            let volume = 1.0;
+            let bin_id = next_bin;
+            next_bin += 1;
+            let member_id = next_member;
+            next_member += 1;
             let name = display_name(&path);
-            let mut sound = Sound {
-                id,
-                name,
+            let member = Sound {
+                id: member_id,
+                name: name.clone(),
                 path: path.clone(),
-                hotkey: None,
-                volume,
+                volume: 1.0,
                 gain_db: 0.0,
                 ram: false,
+                path_label: path.display().to_string(),
+            };
+            self.playback.register(member_id, path, 1.0, 0.0);
+            let mut bin = Bin {
+                id: bin_id,
+                name,
+                hotkey: None,
                 library_id: self.active_library,
+                members: vec![member],
                 search_key: String::new(),
                 hotkey_label: None,
-                path_label: String::new(),
                 flash_until: None,
+                playing_member: None,
             };
-            sound.refresh_labels();
-            self.playback.register(id, path, volume, 0.0);
-            self.sounds.push(sound);
+            bin.refresh_labels();
+            self.bins.push(bin);
             added += 1;
-            last_id = Some(id);
+            last_id = Some(bin_id);
         }
 
         if added > 0 {
-            self.next_id = next_id;
+            self.next_bin_id = next_bin;
+            self.next_member_id = next_member;
             if let Some(id) = last_id {
                 self.selection.set_single(id);
             }
@@ -1720,14 +1840,14 @@ impl App {
         }
     }
 
-    /// The active library's sounds in tab order, in the shape the chord rules
+    /// The active library's bins in tab order, in the shape the chord rules
     /// want. Only the active library is registered (FR-5.7.7), so only it can
     /// conflict.
-    fn chord_sounds(&self) -> impl Iterator<Item = (u64, Option<Hotkey>)> + '_ {
-        self.sounds
+    fn chord_bins(&self) -> impl Iterator<Item = (u64, Option<Hotkey>)> + '_ {
+        self.bins
             .iter()
-            .filter(|sound| sound.library_id == self.active_library)
-            .map(|sound| (sound.id, sound.hotkey))
+            .filter(|bin| bin.library_id == self.active_library)
+            .map(|bin| (bin.id, bin.hotkey))
     }
 
     /// The stop-all chord that is actually live, if the feature is enabled.
@@ -1743,17 +1863,17 @@ impl App {
     fn owner_label(&self, owner: ChordOwner) -> String {
         match owner {
             ChordOwner::StopAll => "Stop all".to_string(),
-            ChordOwner::Sound(id) => format!("\"{}\"", self.sound_name(id)),
+            ChordOwner::Sound(id) => format!("\"{}\"", self.bin_name(id)),
         }
     }
 
     fn sync_hotkeys(&mut self) {
         // One owner for the duplicate rules (FR-5.7.5): the stop-all chord beats
-        // sounds and the first sound in tab order beats later ones. Every loser is
+        // bins and the first bin in tab order beats later ones. Every loser is
         // unbound like a manual clear, logged, and the change is persisted.
         let mut changed = false;
-        for id in duplicate_sounds(self.chord_sounds(), self.stop_all_chord()) {
-            if let Some((name, hotkey)) = self.clear_sound_hotkey(id) {
+        for id in duplicate_sounds(self.chord_bins(), self.stop_all_chord()) {
+            if let Some((name, hotkey)) = self.clear_bin_hotkey(id) {
                 self.log(
                     StatusKind::Warning,
                     format!(
@@ -1765,7 +1885,7 @@ impl App {
             }
         }
         let bindings: Vec<(u64, Hotkey)> = self
-            .chord_sounds()
+            .chord_bins()
             .filter_map(|(id, hotkey)| hotkey.map(|hotkey| (id, hotkey)))
             .collect();
         self.hotkeys.set_stop_all(self.stop_all_chord());
@@ -1775,31 +1895,59 @@ impl App {
         }
     }
 
-    /// Drops a sound's hotkey and returns it with the sound's name, so the caller
-    /// can explain the change. The one unbind path (FR-5.3.5): RAM off, not
-    /// retained, no stale error.
-    fn clear_sound_hotkey(&mut self, id: u64) -> Option<(String, Hotkey)> {
-        let sound = self.sounds.iter_mut().find(|sound| sound.id == id)?;
-        let hotkey = unbind(sound)?;
-        let name = sound.name.clone();
-        self.playback.set_retain(id, false);
+    /// Drops a bin's hotkey and returns it with the bin's name, so the caller
+    /// can explain the change. The one unbind path (FR-5.3.5): every member's
+    /// preload flag goes off, not retained, no stale error.
+    fn clear_bin_hotkey(&mut self, id: u64) -> Option<(String, Hotkey)> {
+        let (name, hotkey, members) = {
+            let bin = self.bins.iter_mut().find(|bin| bin.id == id)?;
+            let hotkey = unbind(bin)?;
+            let members: Vec<u64> = bin.members.iter().map(|member| member.id).collect();
+            (bin.name.clone(), hotkey, members)
+        };
+        for member in members {
+            self.playback.set_retain(member, false);
+        }
         Some((name, hotkey))
     }
 
     /// Only the active library is live: its hotkeys are registered and only its
-    /// hotkey sounds may stay in RAM. Switching tabs swaps the whole set.
+    /// bins may keep their next pick in RAM. Switching tabs swaps the whole set.
     fn sync_active_library(&mut self) {
         self.sync_hotkeys();
-        for sound in &self.sounds {
-            self.playback.ensure_lock(sound.id);
-            let keep = ram_eligible(sound, self.active_library) && sound.ram;
-            // Passive re-assert: a refusal or decode failure survives the tab
-            // round trip instead of being re-decoded and re-logged.
-            self.playback.sync_retain(sound.id, keep);
-            if keep {
-                self.playback.ensure_loaded(sound.id);
+        for bin in &self.bins {
+            for member in &bin.members {
+                self.playback.ensure_lock(member.id);
             }
         }
+        self.refresh_bins();
+    }
+
+    /// Push the board's current shape into the shared pick registry: membership,
+    /// presence, the per-file preload flag and whether the bin may arm at all.
+    /// One `info_map` serves every member.
+    fn refresh_bins(&mut self) {
+        let mut member_ids = Vec::new();
+        for bin in &self.bins {
+            member_ids.extend(bin.members.iter().map(|member| member.id));
+        }
+        let infos = self.playback.info_map(&member_ids);
+        for bin in &self.bins {
+            let members = bin
+                .members
+                .iter()
+                .map(|member| MemberState {
+                    id: member.id,
+                    present: !infos.get(&member.id).map(is_missing).unwrap_or(false),
+                    armable: member.ram,
+                })
+                .collect();
+            let arm_allowed = ram_eligible(bin, self.active_library);
+            self.bins_registry.set_bin(bin.id, members, arm_allowed);
+        }
+        let keep: Vec<u64> = self.bins.iter().map(|bin| bin.id).collect();
+        self.bins_registry.retain_bins(&keep);
+        self.bins_registry.arm_all();
         self.invalidate_playback_stats();
     }
 
@@ -1833,13 +1981,15 @@ impl App {
     fn ram_summary(&self) -> Option<RamState> {
         let mut eligible = 0usize;
         let mut on = 0usize;
-        for sound in &self.sounds {
-            if !ram_eligible(sound, self.active_library) {
+        for bin in &self.bins {
+            if !ram_eligible(bin, self.active_library) {
                 continue;
             }
-            eligible += 1;
-            if sound.ram {
-                on += 1;
+            for member in &bin.members {
+                eligible += 1;
+                if member.ram {
+                    on += 1;
+                }
             }
         }
         if eligible == 0 {
@@ -1860,48 +2010,46 @@ impl App {
 
     fn set_all_hotkey_ram(&mut self, on: bool) {
         let active = self.active_library;
-        let mut touched = Vec::new();
         let mut changed = false;
-        for sound in &mut self.sounds {
-            // Inactive libraries and hotkey-less sounds are never RAM-eligible;
-            // they keep following the sync path instead of being retained here.
-            if !ram_eligible(sound, active) {
+        for bin in &mut self.bins {
+            // Inactive libraries and hotkey-less bins are never RAM-eligible;
+            // their members keep following the sync path.
+            if !ram_eligible(bin, active) {
                 continue;
             }
-            if sound.ram != on {
-                sound.ram = on;
-                changed = true;
-            }
-            touched.push(sound.id);
-        }
-        for id in touched {
-            self.playback.set_retain(id, on);
-            if on {
-                self.playback.ensure_loaded(id);
+            for member in &mut bin.members {
+                if member.ram != on {
+                    member.ram = on;
+                    changed = true;
+                }
             }
         }
         if changed || self.cfg.preload_hotkey_sounds != on {
             self.cfg.preload_hotkey_sounds = on;
             self.mark_dirty();
         }
+        // The switch edits the default and re-arms the fronts; it does not keep
+        // a whole bin resident.
+        self.refresh_bins();
         self.invalidate_playback_stats();
     }
 
-    fn toggle_sound_ram(&mut self, id: u64) {
+    /// The card's RAM chip: one click turns every member of the bin on or off.
+    /// The bin editor exposes the per-file flags (U2).
+    fn toggle_bin_ram(&mut self, id: u64) {
         let active = self.active_library;
-        let Some(sound) = self.sounds.iter_mut().find(|s| s.id == id) else {
+        let Some(bin) = self.bins.iter_mut().find(|bin| bin.id == id) else {
             return;
         };
-        if !ram_eligible(sound, active) {
+        if !ram_eligible(bin, active) {
             return;
         }
-        sound.ram = !sound.ram;
-        let ram = sound.ram;
-        self.playback.set_retain(id, ram);
-        if ram {
-            self.playback.ensure_loaded(id);
+        let target = !bin.members.iter().all(|member| member.ram);
+        for member in &mut bin.members {
+            member.ram = target;
         }
         self.mark_dirty();
+        self.refresh_bins();
         self.invalidate_playback_stats();
     }
 
@@ -1918,29 +2066,36 @@ impl App {
         self.dirty = true;
     }
 
-    /// Snapshot the runtime tabs/sounds into their storage form.
+    /// Snapshot the runtime tabs/bins into their storage form.
     fn storage_libraries(&self) -> Vec<storage::LibraryConfig> {
         self.libraries
             .iter()
             .map(|library| storage::LibraryConfig {
                 id: library.id,
                 name: library.name.clone(),
-                sounds: self
-                    .sounds
+                bins: self
+                    .bins
                     .iter()
-                    .filter(|sound| sound.library_id == library.id)
-                    .map(|sound| storage::SoundConfig {
-                        id: sound.id,
-                        name: sound.name.clone(),
-                        path: model::portable_path(&sound.path),
-                        hotkey: sound.hotkey.map(|h| h.label()),
-                        volume: sound.volume,
-                        gain_db: sound.gain_db,
-                        ram: if sound.hotkey.is_some() {
-                            Some(sound.ram)
-                        } else {
-                            None
-                        },
+                    .filter(|bin| bin.library_id == library.id)
+                    .map(|bin| storage::BinConfig {
+                        id: bin.id,
+                        name: bin.name.clone(),
+                        hotkey: bin.hotkey.map(|hotkey| hotkey.label()),
+                        sounds: bin
+                            .members
+                            .iter()
+                            .map(|member| storage::SoundConfig {
+                                id: member.id,
+                                path: model::portable_path(&member.path),
+                                volume: member.volume,
+                                gain_db: member.gain_db,
+                                ram: if bin.hotkey.is_some() {
+                                    Some(member.ram)
+                                } else {
+                                    None
+                                },
+                            })
+                            .collect(),
                     })
                     .collect(),
             })
@@ -2103,12 +2258,19 @@ impl App {
                 let sounds = bundle
                     .libraries
                     .iter()
-                    .map(|library| library.sounds.len())
+                    .flat_map(|library| library.bins.iter())
+                    .map(|bin| bin.sounds.len())
+                    .sum();
+                let bins = bundle
+                    .libraries
+                    .iter()
+                    .map(|library| library.bins.len())
                     .sum();
                 let libraries = bundle.libraries.len();
                 self.importing = Some(ImportState {
                     name: storage::io::file_label(&path),
                     bundle,
+                    bins,
                     sounds,
                     libraries,
                 });
@@ -2123,6 +2285,7 @@ impl App {
         let Some(ImportState {
             name,
             bundle,
+            bins,
             sounds,
             libraries,
         }) = self.importing.take()
@@ -2150,7 +2313,9 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!(
-                        "Replace current board? {} sound{} across {} librar{} will be replaced.",
+                        "Replace current board? {} bin{} ({} sound{}) across {} librar{} will be replaced.",
+                        bins,
+                        if bins == 1 { "" } else { "s" },
                         sounds,
                         if sounds == 1 { "" } else { "s" },
                         libraries,
@@ -2187,6 +2352,7 @@ impl App {
             self.importing = Some(ImportState {
                 name,
                 bundle,
+                bins,
                 sounds,
                 libraries,
             });
@@ -2206,23 +2372,38 @@ impl App {
         self.engine.stop_loop();
         self.loop_state = LoopState::Idle;
 
-        let retired: Vec<u64> = self.sounds.iter().map(|sound| sound.id).collect();
+        let retired: Vec<u64> = self
+            .bins
+            .iter()
+            .flat_map(|bin| bin.members.iter())
+            .map(|member| member.id)
+            .collect();
         for id in retired {
             self.playback.remove(id);
         }
+        // An import resets the bags: no last pick and no arm survives it.
+        self.bins_registry.clear();
 
         self.cfg = settings;
-        let (new_libraries, new_sounds, warnings) =
+        let (new_libraries, new_bins, warnings) =
             build_board(&libraries, self.cfg.preload_hotkey_sounds);
         for warning in warnings {
             self.log(StatusKind::Warning, warning);
         }
         self.libraries = new_libraries;
-        self.sounds = new_sounds;
-        register_sounds(&self.playback, &self.sounds);
+        self.bins = new_bins;
+        register_members(&self.playback, &self.bins);
 
         self.active_library = self.cfg.active_library;
-        self.next_id = self.sounds.iter().map(|sound| sound.id).max().unwrap_or(0) + 1;
+        self.next_bin_id = self.bins.iter().map(|bin| bin.id).max().unwrap_or(0) + 1;
+        self.next_member_id = self
+            .bins
+            .iter()
+            .flat_map(|bin| bin.members.iter())
+            .map(|member| member.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
         self.selection.clear();
         self.undo = None;
         self.drag = None;
@@ -2230,14 +2411,14 @@ impl App {
         self.filter_needle.clear();
         self.search_pending = None;
 
-        let (sound_count, library_count) = (self.sounds.len(), self.libraries.len());
+        let (bin_count, library_count) = (self.bins.len(), self.libraries.len());
         self.apply_config(ctx);
         self.save_now();
         self.log(
             StatusKind::Success,
             format!(
-                "Imported {sound_count} sound{} across {library_count} librar{}",
-                if sound_count == 1 { "" } else { "s" },
+                "Imported {bin_count} bin{} across {library_count} librar{}",
+                if bin_count == 1 { "" } else { "s" },
                 if library_count == 1 { "y" } else { "ies" }
             ),
         );
@@ -2389,12 +2570,55 @@ impl App {
         record_status(&mut self.statuses, kind, text);
     }
 
-    fn sound_name(&self, id: u64) -> String {
-        self.sounds
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.name.clone())
+    /// The name a playback event and a refusal use: the owning bin's, so a
+    /// refusal reads `"Laughs" is too big` rather than one file's name.
+    fn owner_name(&self, member_id: u64) -> String {
+        self.bin_of_member(member_id)
+            .map(|bin| bin.name.clone())
             .unwrap_or_else(|| "Unknown sound".to_string())
+    }
+
+    fn bin_name(&self, id: u64) -> String {
+        self.bins
+            .iter()
+            .find(|bin| bin.id == id)
+            .map(|bin| bin.name.clone())
+            .unwrap_or_else(|| "Unknown bin".to_string())
+    }
+
+    fn bin_of_member(&self, member_id: u64) -> Option<&Bin> {
+        self.bins
+            .iter()
+            .find(|bin| bin.members.iter().any(|member| member.id == member_id))
+    }
+
+    fn member(&self, id: u64) -> Option<&Sound> {
+        self.bins
+            .iter()
+            .flat_map(|bin| bin.members.iter())
+            .find(|member| member.id == id)
+    }
+
+    fn member_mut(&mut self, id: u64) -> Option<&mut Sound> {
+        self.bins
+            .iter_mut()
+            .find(|bin| bin.members.iter().any(|member| member.id == id))
+            .and_then(|bin| bin.members.iter_mut().find(|member| member.id == id))
+    }
+
+    fn member_name_path(&self, id: u64) -> Option<(String, PathBuf)> {
+        self.member(id)
+            .map(|member| (member.name.clone(), member.path.clone()))
+    }
+
+    /// Whether another member already holds this file. The same board-wide rule
+    /// as `add_files`, applied to a relink.
+    fn path_claimed_except(&self, except_member: u64, path: &Path) -> bool {
+        let key = canonical_key(path);
+        self.bins
+            .iter()
+            .flat_map(|bin| bin.members.iter())
+            .any(|member| member.id != except_member && canonical_key(&member.path) == key)
     }
 
     fn library_name(&self, id: u64) -> String {
@@ -3447,13 +3671,31 @@ impl App {
         scratch.clear();
 
         self.filtered_indices(&mut scratch.filtered);
-        let active = self.engine.active();
+
+        // Membership first: the member -> bin map is what lets a playing voice be
+        // painted on its card, and it also lists the members whose state the
+        // frame needs.
+        let mut member_ids: Vec<u64> = Vec::new();
+        for &index in &scratch.filtered {
+            let bin = &self.bins[index];
+            scratch.ids.push(bin.id);
+            for member in &bin.members {
+                scratch.owners.insert(member.id, bin.id);
+                member_ids.push(member.id);
+            }
+        }
+        // A search or tab switch must not leave selected ids the user cannot see.
+        self.selection.retain_visible(&scratch.ids);
+
         // `Some(progress)` while a voice plays; the inner option is the bar, which
         // stays `None` until the stream's duration is known.
-        for voice in &active {
+        for voice in &self.engine.active() {
+            let Some(&bin_id) = scratch.owners.get(&voice.sound_id) else {
+                continue;
+            };
             scratch
                 .playing
-                .entry(voice.sound_id)
+                .entry(bin_id)
                 .and_modify(|known| {
                     if let Some(progress) = voice.progress {
                         *known = Some(known.unwrap_or(0.0).max(progress));
@@ -3462,13 +3704,8 @@ impl App {
                 .or_insert(voice.progress);
         }
 
-        // Only query playback state for sounds that are actually on screen.
-        for &index in &scratch.filtered {
-            scratch.ids.push(self.sounds[index].id);
-        }
-        // A search or tab switch must not leave selected ids the user cannot see.
-        self.selection.retain_visible(&scratch.ids);
-        let infos = self.playback.info_map(&scratch.ids);
+        let infos = self.playback.info_map(&member_ids);
+        let runtimes = self.bins_registry.snapshot();
 
         let mut rects: Vec<(u64, Rect)> = Vec::new();
         let mut rows: Vec<(u64, Rect)> = Vec::new();
@@ -3477,16 +3714,16 @@ impl App {
             .capture
             .as_ref()
             .and_then(|capture| match capture.target {
-                CaptureTarget::Sound(id) => Some(id),
+                CaptureTarget::Bin(id) => Some(id),
                 CaptureTarget::StopAll => None,
             });
 
         let mut board_view = Rect::NOTHING;
-        if self.sounds.is_empty()
+        if self.bins.is_empty()
             || !self
-                .sounds
+                .bins
                 .iter()
-                .any(|sound| sound.library_id == self.active_library)
+                .any(|bin| bin.library_id == self.active_library)
         {
             self.empty_state(ui);
         } else if scratch.filtered.is_empty() {
@@ -3501,10 +3738,11 @@ impl App {
                     match self.cfg.layout {
                         SoundLayout::Grid => draw_grid(
                             ui,
-                            &self.sounds,
+                            &self.bins,
                             &self.libraries,
                             &scratch.filtered,
                             &infos,
+                            &runtimes,
                             &scratch.playing,
                             allow_drag,
                             capture_id,
@@ -3515,10 +3753,11 @@ impl App {
                         ),
                         SoundLayout::List => draw_list(
                             ui,
-                            &self.sounds,
+                            &self.bins,
                             &self.libraries,
                             &scratch.filtered,
                             &infos,
+                            &runtimes,
                             &scratch.playing,
                             allow_drag,
                             capture_id,
@@ -3634,13 +3873,13 @@ impl App {
         let mut delete = None;
         let mut add = false;
 
-        // A card drag highlights the tab it would move the sound into (UI-5).
+        // A card drag highlights the tab it would move the bin into (UI-5).
         // The source library is looked up once, not per tab.
         let drag_source = self.drag.as_ref().and_then(|drag| {
-            self.sounds
+            self.bins
                 .iter()
-                .find(|sound| sound.id == drag.sound_id)
-                .map(|sound| sound.library_id)
+                .find(|bin| bin.id == drag.bin_id)
+                .map(|bin| bin.library_id)
         });
         let drag_pointer = match drag_source {
             Some(_) => ui.ctx().input(|input| input.pointer.interact_pos()),
@@ -3795,8 +4034,8 @@ impl App {
     }
 
     /// Deletes a library (FR-5.2.3). The last remaining library is refused here, so
-    /// the dialog can always offer somewhere to move its sounds. A library with no
-    /// sounds has nothing to move or remove, so it is applied straight away instead
+    /// the dialog can always offer somewhere to move its bins. A library with no
+    /// bins has nothing to move or remove, so it is applied straight away instead
     /// of asking a question with one possible answer.
     fn delete_library(&mut self, id: u64) {
         if self.libraries.len() <= 1 {
@@ -3806,7 +4045,7 @@ impl App {
         if !self.libraries.iter().any(|library| library.id == id) {
             return;
         }
-        if !self.sounds.iter().any(|sound| sound.library_id == id) {
+        if !self.bins.iter().any(|bin| bin.library_id == id) {
             self.confirm_delete_library(id, LibraryDeleteOutcome::Remove);
             return;
         }
@@ -3847,31 +4086,9 @@ impl App {
             self.engine.stop_all();
         }
 
-        // A pending undo may hold sounds from this library; they are not on the
-        // board, so the loops below cannot reach them.
-        let undo_in_removed = self
-            .undo
-            .as_ref()
-            .map(|undo| {
-                undo.sounds
-                    .iter()
-                    .any(|(sound, _)| sound.library_id == removed.id)
-            })
-            .unwrap_or(false);
-        if undo_in_removed {
-            match outcome {
-                LibraryDeleteOutcome::Move(target) => {
-                    if let Some(undo) = self.undo.as_mut() {
-                        for (sound, _) in &mut undo.sounds {
-                            if sound.library_id == removed.id {
-                                sound.library_id = target;
-                            }
-                        }
-                    }
-                }
-                LibraryDeleteOutcome::Remove => self.undo = None,
-            }
-        }
+        // A pending undo is a snapshot of another board: deleting a library
+        // invalidates it rather than trying to re-home its bins.
+        self.undo = None;
 
         let (kind, summary) = match outcome {
             LibraryDeleteOutcome::Move(target) => {
@@ -3883,9 +4100,9 @@ impl App {
                     fallback
                 };
                 let mut moved = 0usize;
-                for sound in &mut self.sounds {
-                    if sound.library_id == id {
-                        sound.library_id = target;
+                for bin in &mut self.bins {
+                    if bin.library_id == id {
+                        bin.library_id = target;
                         moved += 1;
                     }
                 }
@@ -3895,7 +4112,7 @@ impl App {
                 (
                     StatusKind::Info,
                     Some(format!(
-                        "moved {moved} sound{} to \"{}\"",
+                        "moved {moved} bin{} to \"{}\"",
                         if moved == 1 { "" } else { "s" },
                         self.library_name(target)
                     )),
@@ -3903,15 +4120,19 @@ impl App {
             }
             LibraryDeleteOutcome::Remove => {
                 let doomed: Vec<u64> = self
-                    .sounds
+                    .bins
                     .iter()
-                    .filter(|sound| sound.library_id == id)
-                    .map(|sound| sound.id)
+                    .filter(|bin| bin.library_id == id)
+                    .map(|bin| bin.id)
                     .collect();
                 let count = doomed.len();
-                self.sounds.retain(|sound| sound.library_id != id);
-                for sound_id in doomed {
-                    self.playback.remove(sound_id);
+                let mut member_ids = Vec::new();
+                for bin in self.bins.iter().filter(|bin| doomed.contains(&bin.id)) {
+                    member_ids.extend(bin.members.iter().map(|member| member.id));
+                }
+                self.bins.retain(|bin| bin.library_id != id);
+                for member_id in member_ids {
+                    self.playback.remove(member_id);
                 }
                 self.selection.clear();
                 if was_active {
@@ -3970,9 +4191,9 @@ impl App {
             .map(|target| target.name.clone())
             .unwrap_or_default();
         let count = self
-            .sounds
+            .bins
             .iter()
-            .filter(|sound| sound.library_id == library.id)
+            .filter(|bin| bin.library_id == library.id)
             .count();
 
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
@@ -3987,7 +4208,7 @@ impl App {
             &mut close,
             |ui, dismiss| {
                 let title = format!(
-                    "Delete \"{}\" - {count} sound{}",
+                    "Delete \"{}\" - {count} bin{}",
                     library.name,
                     if count == 1 { "" } else { "s" }
                 );
@@ -3995,7 +4216,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Move the sounds to another library or remove them from the board. \
+                        "Move the bins to another library or remove them from the board. \
                          Audio files stay on disk.",
                     )
                     .size(11.5)
@@ -4021,16 +4242,11 @@ impl App {
                 });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if accent_button(ui, "Move sounds", Vec2::new(120.0, 32.0)).clicked() {
+                    if accent_button(ui, "Move bins", Vec2::new(120.0, 32.0)).clicked() {
                         outcome = Some(LibraryDeleteOutcome::Move(state.target_id));
                     }
-                    if ghost_button_colored(
-                        ui,
-                        "Delete sounds",
-                        Vec2::new(120.0, 32.0),
-                        theme::red(),
-                    )
-                    .clicked()
+                    if ghost_button_colored(ui, "Delete bins", Vec2::new(120.0, 32.0), theme::red())
+                        .clicked()
                     {
                         outcome = Some(LibraryDeleteOutcome::Remove);
                     }
@@ -4055,12 +4271,12 @@ impl App {
     ///
     /// Dropping the block on one of its own cards changes nothing: the block
     /// already sits where the user dropped it.
-    fn reorder_sounds(&mut self, ids: &[u64], target: u64) {
+    fn reorder_bins(&mut self, ids: &[u64], target: u64) {
         let moved = if ids.len() == 1 {
             // A single drag keeps the old remove-and-insert path exactly.
-            move_sound_to_id(&mut self.sounds, ids[0], target)
+            move_bin_to_id(&mut self.bins, ids[0], target)
         } else {
-            move_block_to_id(&mut self.sounds, ids, target)
+            move_block_to_id(&mut self.bins, ids, target)
         };
         if moved {
             if let Some(first) = ids.first() {
@@ -4070,12 +4286,8 @@ impl App {
         }
     }
 
-    fn move_sound_to_library(&mut self, sound_id: u64, library_id: u64) {
-        self.move_sounds_to_library(&[sound_id], library_id);
-    }
-
-    /// Moves every id to `library_id` with the context menu's semantics.
-    fn move_sounds_to_library(&mut self, ids: &[u64], library_id: u64) {
+    /// Moves every bin to `library_id` with the context menu's semantics.
+    fn move_bins_to_library(&mut self, ids: &[u64], library_id: u64) {
         let Some(library) = self.libraries.iter().find(|l| l.id == library_id) else {
             return;
         };
@@ -4083,20 +4295,22 @@ impl App {
         let active = self.active_library;
         let mut moved = 0usize;
         let mut names: Vec<String> = Vec::new();
-        for sound in self.sounds.iter_mut() {
-            if !ids.contains(&sound.id) || sound.library_id == library_id {
+        let mut playing: Vec<u64> = Vec::new();
+        for bin in self.bins.iter_mut() {
+            if !ids.contains(&bin.id) || bin.library_id == library_id {
                 continue;
             }
-            sound.library_id = library_id;
+            bin.library_id = library_id;
             moved += 1;
-            names.push(sound.name.clone());
+            names.push(bin.name.clone());
+            playing.extend(bin.members.iter().map(|member| member.id));
         }
         if moved == 0 {
             return;
         }
         if library_id != active {
-            for id in ids {
-                self.engine.stop_sound(*id);
+            for member in playing {
+                self.engine.stop_sound(member);
             }
             self.selection.remove_ids(ids);
         }
@@ -4110,7 +4324,7 @@ impl App {
         } else {
             self.log(
                 StatusKind::Info,
-                format!("Moved {moved} sounds to \"{label}\""),
+                format!("Moved {moved} bins to \"{label}\""),
             );
         }
     }
@@ -4215,19 +4429,19 @@ impl App {
         );
     }
 
-    /// Fill `out` with the indices of the sounds the board shows, in tab order.
+    /// Fill `out` with the indices of the bins the board shows, in tab order.
     /// The buffer belongs to the caller so a frame does not allocate a new one.
     fn filtered_indices(&self, out: &mut Vec<usize>) {
         out.clear();
         let needle = self.filter_needle.trim();
-        // The cap is a search affordance: without a needle every sound in the tab
+        // The cap is a search affordance: without a needle every bin in the tab
         // must be painted, or the ones past it are invisible and unplayable.
         let searching = !needle.is_empty();
-        for (index, sound) in self.sounds.iter().enumerate() {
-            if sound.library_id != self.active_library {
+        for (index, bin) in self.bins.iter().enumerate() {
+            if bin.library_id != self.active_library {
                 continue;
             }
-            if searching && !sound.search_key.contains(needle) {
+            if searching && !bin.search_key.contains(needle) {
                 continue;
             }
             out.push(index);
@@ -4957,7 +5171,7 @@ impl App {
         }
 
         let (title, subject) = match capture.target {
-            CaptureTarget::Sound(id) => ("Set hotkey", format!("\"{}\"", self.sound_name(id))),
+            CaptureTarget::Bin(id) => ("Set hotkey", format!("\"{}\"", self.bin_name(id))),
             CaptureTarget::StopAll => (
                 "Set stop-all hotkey",
                 "Stops every playing sound".to_string(),
@@ -4967,11 +5181,11 @@ impl App {
         // so the dialog, the rebind and the stop-all path all agree.
         let conflict = capture.current.and_then(|hotkey| {
             let editing = match capture.target {
-                CaptureTarget::Sound(id) => ChordOwner::Sound(id),
+                CaptureTarget::Bin(id) => ChordOwner::Sound(id),
                 CaptureTarget::StopAll => ChordOwner::StopAll,
             };
             chord_owner(
-                self.chord_sounds(),
+                self.chord_bins(),
                 self.stop_all_chord(),
                 hotkey,
                 Some(editing),
@@ -5071,23 +5285,26 @@ impl App {
         if save {
             let mut log_line = None;
             match capture.target {
-                CaptureTarget::Sound(id) => {
+                CaptureTarget::Bin(id) => {
                     if let Some(hotkey) = capture.current {
-                        // A fresh binding starts with the global RAM preference.
+                        // A fresh binding starts every member with the global RAM
+                        // preference.
                         let preload = self.cfg.preload_hotkey_sounds;
-                        if let Some(sound) = self.sounds.iter_mut().find(|s| s.id == id) {
-                            if sound.hotkey.is_none() {
-                                sound.ram = preload;
+                        if let Some(bin) = self.bins.iter_mut().find(|bin| bin.id == id) {
+                            if bin.hotkey.is_none() {
+                                for member in &mut bin.members {
+                                    member.ram = preload;
+                                }
                             }
-                            sound.hotkey = Some(hotkey);
-                            sound.refresh_hotkey_label();
+                            bin.hotkey = Some(hotkey);
+                            bin.refresh_hotkey_label();
                             log_line = Some(format!(
                                 "Hotkey {} assigned to \"{}\"",
                                 hotkey.label(),
-                                sound.name
+                                bin.name
                             ));
                         }
-                    } else if let Some((name, _)) = self.clear_sound_hotkey(id) {
+                    } else if let Some((name, _)) = self.clear_bin_hotkey(id) {
                         log_line = Some(format!("Hotkey cleared for \"{name}\""));
                     }
                 }
@@ -5108,8 +5325,8 @@ impl App {
         }
         if clear {
             match capture.target {
-                CaptureTarget::Sound(id) => {
-                    if let Some((name, _)) = self.clear_sound_hotkey(id) {
+                CaptureTarget::Bin(id) => {
+                    if let Some((name, _)) = self.clear_bin_hotkey(id) {
                         self.log(StatusKind::Info, format!("Hotkey cleared for \"{name}\""));
                     }
                 }
@@ -5135,7 +5352,7 @@ impl App {
         let title = if is_library {
             "Rename library"
         } else {
-            "Rename sound"
+            "Rename bin"
         };
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -5184,11 +5401,11 @@ impl App {
                 return;
             }
             match renaming.target {
-                RenameTarget::Sound(id) => {
+                RenameTarget::Bin(id) => {
                     let mut old_name = None;
-                    if let Some(sound) = self.sounds.iter_mut().find(|s| s.id == id) {
-                        old_name = Some(std::mem::replace(&mut sound.name, name));
-                        sound.refresh_labels();
+                    if let Some(bin) = self.bins.iter_mut().find(|bin| bin.id == id) {
+                        old_name = Some(std::mem::replace(&mut bin.name, name));
+                        bin.refresh_labels();
                     }
                     if let Some(old) = old_name {
                         self.log(StatusKind::Info, format!("Renamed \"{old}\""));
@@ -5223,21 +5440,19 @@ impl App {
         }
     }
 
-    /// The per-sound trim dialog (FR-5.3.17). A value editor, not a live
-    /// control: the slider and the numeric field only edit `GainState::db`, and
-    /// OK is the one thing that reaches the sound — Cancel, Esc, the header X
-    /// and a backdrop click leave the trim untouched.
+    /// The per-file trim dialog (FR-5.3.17). A value editor, not a live control:
+    /// the slider and the numeric field only edit `GainState::db`, and OK is the
+    /// one thing that reaches the file — Cancel, Esc, the header X and a backdrop
+    /// click leave the trim untouched.
     fn gain_modal(&mut self, ctx: &egui::Context) {
         let Some(mut gain) = self.gaining.take() else {
             return;
         };
-        // A sound can leave the board while the dialog is open (undo, import
-        // swap): there is nothing to trim then, so the dialog just closes.
+        // A bin can leave the board while the dialog is open (undo, import swap):
+        // there is nothing to trim then, so the dialog just closes.
         let Some(name) = self
-            .sounds
-            .iter()
-            .find(|sound| sound.id == gain.sound_id)
-            .map(|sound| sound.name.as_str())
+            .member(gain.member_id)
+            .map(|member| member.name.clone())
         else {
             return;
         };
@@ -5332,7 +5547,7 @@ impl App {
             // A number in the field wins (the user may have typed and pressed OK
             // without leaving it); otherwise the pending slider value stands.
             let db = parse_gain_db(&gain.text).unwrap_or(gain.db);
-            self.set_sound_gain(gain.sound_id, db);
+            self.set_member_gain(gain.member_id, db);
             return;
         }
         if !close {
@@ -5641,21 +5856,21 @@ impl App {
         }
         if delete {
             let ids = self.selection.ids.clone();
-            self.remove_sounds(&ids);
+            self.remove_bins(&ids);
         }
         if space {
             if let Some(id) = self.selection.focus() {
                 // Space plays what is focused; only a plain click collapses the
-                // selection to one sound (SPEC §7).
-                self.play_focused(id);
+                // selection to one bin (SPEC §7).
+                self.play_bin_focused(id);
             }
         }
         if f2 {
             if let Some(id) = self.selection.single() {
-                if let Some(sound) = self.sounds.iter().find(|s| s.id == id) {
+                if let Some(bin) = self.bins.iter().find(|bin| bin.id == id) {
                     self.renaming = Some(RenameState {
-                        target: RenameTarget::Sound(id),
-                        buffer: sound.name.clone(),
+                        target: RenameTarget::Bin(id),
+                        buffer: bin.name.clone(),
                         focus: true,
                     });
                 }
@@ -5737,9 +5952,9 @@ impl App {
 
         let now = Instant::now();
         let flashing = self
-            .sounds
+            .bins
             .iter()
-            .any(|sound| sound.flash_until.map(|until| until > now).unwrap_or(false));
+            .any(|bin| bin.flash_until.map(|until| until > now).unwrap_or(false));
         let fading = self.page_fade.elapsed() < Duration::from_millis(90)
             || self.settings_opened.elapsed() < Duration::from_millis(90)
             || self.settings_tab_fade.elapsed() < Duration::from_millis(90);
@@ -5806,7 +6021,7 @@ impl App {
                 playing += 1;
             }
         }
-        let total = self.sounds.len();
+        let total = self.bins.len();
         let state = (playing, total);
         if self.last_tip == Some(state) {
             return;
@@ -5815,7 +6030,7 @@ impl App {
         let tip = if playing > 0 {
             format!("{APP_NAME} - {playing} playing")
         } else {
-            format!("{APP_NAME} - {total} sounds")
+            format!("{APP_NAME} - {total} bins")
         };
         self.hotkeys.set_tooltip(tip);
     }
@@ -6058,21 +6273,32 @@ fn since(seconds: u64) -> Instant {
         .unwrap_or_else(Instant::now)
 }
 
-/// Lower-cased haystack for search: display name plus file name.
-fn search_key(name: &str, path: &Path) -> String {
-    let file = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    format!("{} {}", name.to_lowercase(), file)
+/// Lower-cased haystack for search: the bin name plus every member's file name.
+fn bin_search_key(name: &str, members: &[Sound]) -> String {
+    let mut key = name.to_lowercase();
+    for member in members {
+        key.push(' ');
+        key.push_str(&member.name.to_lowercase());
+    }
+    key
 }
 
 impl Sound {
-    /// Rebuild the cached strings the board paints from. Call after the name or
-    /// path changes — this is the only place they are derived.
+    /// Rebuild the cached strings the board paints from. Call after the path
+    /// changes — this is the only place they are derived.
     fn refresh_labels(&mut self) {
-        self.search_key = search_key(&self.name, &self.path);
         self.path_label = self.path.display().to_string();
+    }
+}
+
+impl Bin {
+    /// Rebuild the cached strings the board paints from. Call after the name, a
+    /// member's path or the membership changes.
+    fn refresh_labels(&mut self) {
+        for member in &mut self.members {
+            member.refresh_labels();
+        }
+        self.search_key = bin_search_key(&self.name, &self.members);
         self.refresh_hotkey_label();
     }
 
@@ -6099,37 +6325,58 @@ fn claim_unique(claimed: &mut HashSet<String>, path: &Path) -> bool {
     claimed.insert(canonical_key(path))
 }
 
-/// First id free for a batch of new sounds: past everything on the board, and
-/// never below the counter that keeps a removed sound's id from coming back.
-fn free_sound_id(sounds: &[Sound], next_id: u64) -> u64 {
-    next_id.max(sounds.iter().map(|sound| sound.id).max().unwrap_or(0) + 1)
+/// First id free for a batch of new bins: past everything on the board, and never
+/// below the counter that keeps a removed bin's id from coming back.
+fn free_bin_id(bins: &[Bin], next_id: u64) -> u64 {
+    next_id.max(bins.iter().map(|bin| bin.id).max().unwrap_or(0) + 1)
 }
 
-/// A sound's only RAM-eligibility rule (FR-5.3.5 + FR-5.2.5): it needs a hotkey
+/// The same rule for the member id space.
+fn free_member_id(bins: &[Bin], next_id: u64) -> u64 {
+    next_id.max(
+        bins.iter()
+            .flat_map(|bin| bin.members.iter())
+            .map(|member| member.id)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    )
+}
+
+/// A bin's only RAM-eligibility rule (FR-5.3.5 + FR-5.2.5): it needs a hotkey
 /// and it has to be in the library whose hotkeys are bound. Everything else is
 /// streamed from disk, so retention, preloading and the RAM controls all read
-/// this one predicate.
-fn ram_eligible(sound: &Sound, active_library: u64) -> bool {
-    sound.hotkey.is_some() && sound.library_id == active_library
+/// this one predicate. The per-file flag is a second, independent gate.
+fn ram_eligible(bin: &Bin, active_library: u64) -> bool {
+    bin.hotkey.is_some() && bin.library_id == active_library
 }
 
-/// Re-insert an undone delete at its old index and re-register it with playback.
+/// Re-insert an undone delete at its old index and re-register every member with
+/// playback.
 ///
 /// The missing flag is judged from the restored path, so a healthy file comes back
 /// healthy (the old code asked the board instead, which no longer held the sound,
 /// and marked every restored sound missing).
-fn restore_sounds(sounds: &mut Vec<Sound>, playback: &Playback, undo: UndoDelete) -> Vec<u64> {
-    let mut ids = Vec::with_capacity(undo.sounds.len());
+fn restore_bins(bins: &mut Vec<Bin>, playback: &Playback, undo: UndoDelete) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(undo.bins.len());
     // Ascending original indices, inserted in that order, reproduce the list.
-    for (sound, index) in undo.sounds {
-        let index = index.min(sounds.len());
-        let id = sound.id;
-        playback.register(id, sound.path.clone(), sound.volume, sound.gain_db);
-        // `Playback` owns the "is the file missing" decision. Re-registering already
-        // set it from the restored path, so the message is refreshed from that.
-        let missing = playback.info(id).missing;
-        playback.mark_missing(id, missing, None);
-        sounds.insert(index, sound);
+    for (bin, index) in undo.bins {
+        let index = index.min(bins.len());
+        let id = bin.id;
+        for member in &bin.members {
+            playback.register(
+                member.id,
+                member.path.clone(),
+                member.volume,
+                member.gain_db,
+            );
+            // `Playback` owns the "is the file missing" decision. Re-registering
+            // already set it from the restored path, so the message is refreshed
+            // from that.
+            let missing = playback.info(member.id).missing;
+            playback.mark_missing(member.id, missing, None);
+        }
+        bins.insert(index, bin);
         ids.push(id);
     }
     ids
@@ -6144,12 +6391,12 @@ fn drop_target(rects: &[(u64, Rect)], pointer: Pos2) -> Option<u64> {
         .map(|(id, _)| *id)
 }
 
-/// What a released card drag lands on: a library tab moves the sound to that
-/// library, a card/row reorders it inside the current one (B11).
+/// What a released card drag lands on: a library tab moves the bin to that
+/// library, a card reorders it inside the current one (B11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DropLanding {
     Library(u64),
-    Sound(u64),
+    Bin(u64),
 }
 
 /// Tabs win over the board: they sit outside it, so there is no overlap to
@@ -6165,7 +6412,7 @@ fn drop_landing(
     }
     drop_target(cards, pointer)
         .or_else(|| drop_target(rows, pointer))
-        .map(DropLanding::Sound)
+        .map(DropLanding::Bin)
 }
 
 /// The library `step` tabs away from `active`, wrapping at both ends. `None`
@@ -6180,20 +6427,20 @@ fn cycle_library(libraries: &[Library], active: u64, step: isize) -> Option<u64>
     libraries.get(next).map(|library| library.id)
 }
 
-/// Move `id` to `target`'s position, keeping every other sound in order. Returns
+/// Move `id` to `target`'s position, keeping every other bin in order. Returns
 /// whether anything moved; a source or target that left the board is skipped.
-fn move_sound_to_id(sounds: &mut Vec<Sound>, id: u64, target: u64) -> bool {
+fn move_bin_to_id(bins: &mut Vec<Bin>, id: u64, target: u64) -> bool {
     let (Some(from), Some(to)) = (
-        sounds.iter().position(|sound| sound.id == id),
-        sounds.iter().position(|sound| sound.id == target),
+        bins.iter().position(|bin| bin.id == id),
+        bins.iter().position(|bin| bin.id == target),
     ) else {
         return false;
     };
     if from == to {
         return false;
     }
-    let sound = sounds.remove(from);
-    sounds.insert(to, sound);
+    let bin = bins.remove(from);
+    bins.insert(to, bin);
     true
 }
 
@@ -6204,37 +6451,37 @@ fn move_sound_to_id(sounds: &mut Vec<Sound>, id: u64, target: u64) -> bool {
 /// Returns false — and leaves the board untouched — when there is nothing to do:
 /// fewer than two ids, a target inside the block, or a target that is not on the
 /// board.
-fn move_block_to_id(sounds: &mut Vec<Sound>, ids: &[u64], target: u64) -> bool {
+fn move_block_to_id(bins: &mut Vec<Bin>, ids: &[u64], target: u64) -> bool {
     if ids.len() < 2 || ids.contains(&target) {
         return false;
     }
-    let Some(target_index) = sounds.iter().position(|sound| sound.id == target) else {
+    let Some(target_index) = bins.iter().position(|bin| bin.id == target) else {
         return false;
     };
-    let Some(first) = sounds.iter().position(|sound| ids.contains(&sound.id)) else {
+    let Some(first) = bins.iter().position(|bin| ids.contains(&bin.id)) else {
         return false;
     };
-    let mut moved: Vec<Sound> = Vec::with_capacity(ids.len());
-    let mut rest: Vec<Sound> = Vec::with_capacity(sounds.len());
-    for sound in sounds.drain(..) {
-        if ids.contains(&sound.id) {
-            moved.push(sound);
+    let mut moved: Vec<Bin> = Vec::with_capacity(ids.len());
+    let mut rest: Vec<Bin> = Vec::with_capacity(bins.len());
+    for bin in bins.drain(..) {
+        if ids.contains(&bin.id) {
+            moved.push(bin);
         } else {
-            rest.push(sound);
+            rest.push(bin);
         }
     }
-    let Some(position) = rest.iter().position(|sound| sound.id == target) else {
+    let Some(position) = rest.iter().position(|bin| bin.id == target) else {
         // Cannot happen — the target is on the board and not in the block — but
-        // never drop sounds if it does.
+        // never drop bins if it does.
         rest.extend(moved);
-        *sounds = rest;
+        *bins = rest;
         return false;
     };
     let insert_at = position + usize::from(first < target_index);
-    for (offset, sound) in moved.into_iter().enumerate() {
-        rest.insert(insert_at + offset, sound);
+    for (offset, bin) in moved.into_iter().enumerate() {
+        rest.insert(insert_at + offset, bin);
     }
-    *sounds = rest;
+    *bins = rest;
     true
 }
 
@@ -6250,11 +6497,11 @@ fn library_deleted_line(label: &str, note: Option<&str>) -> String {
 }
 
 /// The note a removal puts after the library name. `None` when the library held no
-/// sounds: there is no count to report, so the line stops at the name.
+/// bins: there is no count to report, so the line stops at the name.
 fn library_removal_note(count: usize) -> Option<String> {
     (count > 0).then(|| {
         format!(
-            "removed {count} sound{} from the board",
+            "removed {count} bin{} from the board",
             if count == 1 { "" } else { "s" }
         )
     })
@@ -6998,10 +7245,11 @@ fn search_field_width(content: f32, pill: f32, gap: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn draw_grid(
     ui: &mut Ui,
-    sounds: &[Sound],
+    bins: &[Bin],
     libraries: &[Library],
     filtered: &[usize],
     infos: &HashMap<u64, SoundInfo>,
+    runtimes: &HashMap<u64, BinRuntime>,
     playing: &HashMap<u64, Option<f32>>,
     drag_enabled: bool,
     capture_id: Option<u64>,
@@ -7013,9 +7261,6 @@ fn draw_grid(
     let spacing = GRID_GAP;
     let width = board_content_width(ui);
     let (columns, card_width) = grid_geometry(width);
-    // One stand-in for sounds the registry has no entry for, so neither the map
-    // lookup nor its error strings are cloned per item.
-    let no_info = SoundInfo::default();
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -7025,26 +7270,26 @@ fn draw_grid(
                     if position > 0 {
                         ui.add_space(spacing);
                     }
-                    let sound = &sounds[index];
-                    let info = infos.get(&sound.id).unwrap_or(&no_info);
-                    let state = playing.get(&sound.id).copied();
-                    let rect = sound_item(
+                    let bin = &bins[index];
+                    let state = playing.get(&bin.id).copied();
+                    let rect = bin_item(
                         ui,
                         Vec2::new(card_width, CARD_HEIGHT),
-                        sound,
-                        info,
+                        bin,
+                        infos,
+                        runtimes.get(&bin.id),
                         state.is_some(),
                         state.flatten(),
                         drag_enabled,
-                        capture_id == Some(sound.id),
-                        selection.contains(sound.id),
+                        capture_id == Some(bin.id),
+                        selection.contains(bin.id),
                         selection.ids.len(),
                         show_ram,
                         libraries,
                         ItemLayout::Grid,
                         actions,
                     );
-                    rects.push((sound.id, rect));
+                    rects.push((bin.id, rect));
                 }
             });
             ui.add_space(spacing);
@@ -7055,10 +7300,11 @@ fn draw_grid(
 #[allow(clippy::too_many_arguments)]
 fn draw_list(
     ui: &mut Ui,
-    sounds: &[Sound],
+    bins: &[Bin],
     libraries: &[Library],
     filtered: &[usize],
     infos: &HashMap<u64, SoundInfo>,
+    runtimes: &HashMap<u64, BinRuntime>,
     playing: &HashMap<u64, Option<f32>>,
     drag_enabled: bool,
     capture_id: Option<u64>,
@@ -7067,8 +7313,6 @@ fn draw_list(
     rects: &mut Vec<(u64, Rect)>,
     actions: &mut Vec<Action>,
 ) {
-    // One stand-in for sounds the registry has no entry for (see `draw_grid`).
-    let no_info = SoundInfo::default();
     ui.horizontal_top(|ui| {
         let available = board_content_width(ui);
         let content_width = available.min(1100.0);
@@ -7078,26 +7322,26 @@ fn draw_list(
             ui.set_width(content_width);
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for &index in filtered {
-                let sound = &sounds[index];
-                let info = infos.get(&sound.id).unwrap_or(&no_info);
-                let state = playing.get(&sound.id).copied();
-                let rect = sound_item(
+                let bin = &bins[index];
+                let state = playing.get(&bin.id).copied();
+                let rect = bin_item(
                     ui,
                     Vec2::new(ui.available_width(), ROW_HEIGHT),
-                    sound,
-                    info,
+                    bin,
+                    infos,
+                    runtimes.get(&bin.id),
                     state.is_some(),
                     state.flatten(),
                     drag_enabled,
-                    capture_id == Some(sound.id),
-                    selection.contains(sound.id),
+                    capture_id == Some(bin.id),
+                    selection.contains(bin.id),
                     selection.ids.len(),
                     show_ram,
                     libraries,
                     ItemLayout::List,
                     actions,
                 );
-                rects.push((sound.id, rect));
+                rects.push((bin.id, rect));
                 ui.add_space(6.0);
             }
         });
@@ -7212,25 +7456,27 @@ fn close_button(ui: &mut Ui, painter: &egui::Painter, rect: Rect, id: Id) -> egu
     response
 }
 
-/// Removes a sound's binding and the state that depends on it (FR-5.3.5): the
-/// hotkey is gone and RAM preloading is off. Returns
-/// the dropped hotkey so the caller can name it in the log.
-fn unbind(sound: &mut Sound) -> Option<Hotkey> {
-    let hotkey = sound.hotkey.take()?;
-    sound.ram = false;
-    sound.refresh_hotkey_label();
+/// Removes a bin's binding and the state that depends on it (FR-5.3.5): the
+/// hotkey is gone and every member's preload flag is off. Returns the dropped
+/// hotkey so the caller can name it in the log.
+fn unbind(bin: &mut Bin) -> Option<Hotkey> {
+    let hotkey = bin.hotkey.take()?;
+    for member in &mut bin.members {
+        member.ram = false;
+    }
+    bin.refresh_hotkey_label();
     Some(hotkey)
 }
 
 /// Hotkey pill shared by cards and rows. Returns true when clicked. While the
-/// sound's chord is being captured the pill turns red, which is what tells the
+/// bin's chord is being captured the pill turns red, which is what tells the
 /// user the dialog belongs to this item.
 fn hotkey_pill(
     ui: &mut Ui,
     painter: &egui::Painter,
     rect: Rect,
     id: Id,
-    sound: &Sound,
+    bin: &Bin,
     capture_active: bool,
     font_size: f32,
 ) -> bool {
@@ -7256,8 +7502,8 @@ fn hotkey_pill(
     );
     let press = anim::press(ui, id, pill.is_pointer_button_down_on());
     press_overlay(painter, rect, theme::RADIUS_MD, press);
-    // The label is cached on the sound; only the colour depends on the modal.
-    let (label, color) = match &sound.hotkey_label {
+    // The label is cached on the bin; only the colour depends on the modal.
+    let (label, color) = match &bin.hotkey_label {
         Some(label) => (
             label.as_str(),
             if capture_active {
@@ -7284,29 +7530,33 @@ fn hotkey_pill(
     clicked
 }
 
-/// RAM / disk / missing chip. Returns the action for a click, if any.
+/// RAM / disk / arming / missing chip. A readout of the bin's **next** pick;
+/// clicking it toggles every member's preload flag. Returns the action for a
+/// click, if any.
 #[allow(clippy::too_many_arguments)]
 fn ram_chip(
     ui: &mut Ui,
     painter: &egui::Painter,
     rect: Rect,
     id: Id,
-    sound: &Sound,
-    info: &SoundInfo,
+    bin: &Bin,
+    armed: Option<&SoundInfo>,
+    missing: bool,
     font_size: f32,
     show_ram: bool,
 ) -> Option<Action> {
-    let missing = is_missing(info);
-    let has_hotkey = sound.hotkey.is_some();
+    let has_hotkey = bin.hotkey.is_some();
     if !missing && (!has_hotkey || !show_ram) {
         return None;
     }
-    let ram_active = has_hotkey && info.loaded;
+    let loaded = has_hotkey && armed.map(|info| info.loaded).unwrap_or(false);
+    let loading = has_hotkey && armed.map(|info| info.loading).unwrap_or(false);
+    let refused = has_hotkey && armed.map(|info| info.refused).unwrap_or(false);
     let (label, color) = if missing {
         ("MISSING", theme::red())
-    } else if info.loading {
-        ("LOADING", theme::muted())
-    } else if ram_active {
+    } else if loading {
+        ("ARMING", theme::muted())
+    } else if loaded {
         ("RAM", theme::purple())
     } else {
         ("DISK", theme::faint())
@@ -7332,23 +7582,30 @@ fn ram_chip(
     let clicked = chip.clicked();
     if chip.hovered() {
         chip.on_hover_text(if missing {
-            "File is missing - click to locate"
-        } else if ram_active {
-            "In RAM - click to play from disk"
-        } else if info.refused {
-            "Too long or over the preload budget - always plays from disk"
+            "Every sound in this bin is missing"
+        } else if loading {
+            "Loading the next pick into RAM"
+        } else if loaded {
+            "The next pick is in RAM - click to play from disk"
+        } else if refused {
+            "The next pick is too big or over the preload budget - it streams from disk"
+        } else if has_hotkey {
+            "The next pick plays from disk - click to keep it in RAM"
         } else {
-            "Playing from disk - click to keep in RAM"
+            "Give this bin a hotkey to preload it"
         });
     }
     if !clicked {
         return None;
     }
-    Some(if missing {
-        Action::Locate(sound.id)
-    } else {
-        Action::ToggleRam(sound.id)
-    })
+    if missing {
+        // Only a one-file bin can point Locate at the file that is gone.
+        if bin.members.len() == 1 {
+            return Some(Action::Locate(bin.members[0].id));
+        }
+        return None;
+    }
+    has_hotkey.then_some(Action::ToggleRam(bin.id))
 }
 
 /// Accent wash for icon-only buttons, driven by an already-tweened hover value.
@@ -7597,16 +7854,17 @@ fn item_geometry(
     }
 }
 
-/// One sound item for both the grid and the list. Painting follows the list's
+/// One bin item for both the grid and the list. Painting follows the list's
 /// order (name, pill, chip, close, volume, progress); the layouts never overlap
 /// those rects, so the order is invisible. Actions are appended to the caller's
 /// buffer, so a frame of cards allocates nothing per item.
 #[allow(clippy::too_many_arguments)]
-fn sound_item(
+fn bin_item(
     ui: &mut Ui,
     size: Vec2,
-    sound: &Sound,
-    info: &SoundInfo,
+    bin: &Bin,
+    infos: &HashMap<u64, SoundInfo>,
+    runtime: Option<&BinRuntime>,
     playing: bool,
     progress: Option<f32>,
     drag_enabled: bool,
@@ -7620,21 +7878,31 @@ fn sound_item(
 ) -> Rect {
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter().clone();
-    let has_hotkey = sound.hotkey.is_some();
-    let ram_active = has_hotkey && info.loaded;
-    let missing = is_missing(info);
-    let flash = sound
-        .flash_until
-        .map(|t| t > Instant::now())
-        .unwrap_or(false);
-    let geometry = item_geometry(layout, rect, has_hotkey, show_ram, missing);
+    let has_hotkey = bin.hotkey.is_some();
+    let single = bin.members.len() == 1;
+
+    // The card only needs an aggregate of its members: how many are missing and
+    // what the armed (next) member's state is.
+    let missing_count = bin
+        .members
+        .iter()
+        .filter(|member| infos.get(&member.id).map(is_missing).unwrap_or(false))
+        .count();
+    let all_missing = !bin.members.is_empty() && missing_count == bin.members.len();
+    let armed_info = runtime
+        .and_then(|runtime| runtime.armed)
+        .and_then(|id| infos.get(&id));
+    let ram_active = has_hotkey && armed_info.map(|info| info.loaded).unwrap_or(false);
+    let flash = bin.flash_until.map(|t| t > Instant::now()).unwrap_or(false);
+    let geometry = item_geometry(layout, rect, has_hotkey, show_ram, all_missing);
 
     let hover = anim::hover(
         ui,
-        Id::unique((geometry.hover_tag, sound.id)),
+        Id::unique((geometry.hover_tag, bin.id)),
         response.hovered(),
     );
-    let (fill, border, width) = sound_surface(hover, ram_active, playing, missing, selected, flash);
+    let (fill, border, width) =
+        sound_surface(hover, ram_active, playing, all_missing, selected, flash);
     let radius = CornerRadius::same(geometry.radius);
     painter.rect(
         rect,
@@ -7655,20 +7923,20 @@ fn sound_item(
 
     if response.clicked() {
         // Ctrl/Shift change the selection; a plain click plays (and collapses
-        // the selection to this sound).
+        // the selection to this bin).
         let modifiers = ui.input(|input| input.modifiers);
         if modifiers.ctrl {
-            actions.push(Action::Select(sound.id, SelectMode::Toggle));
+            actions.push(Action::Select(bin.id, SelectMode::Toggle));
         } else if modifiers.shift {
-            actions.push(Action::Select(sound.id, SelectMode::Range));
+            actions.push(Action::Select(bin.id, SelectMode::Range));
         } else {
-            actions.push(Action::Play(sound.id));
+            actions.push(Action::Play(bin.id));
         }
     }
     if response.secondary_clicked() && !selected {
         // A right-click outside the selection picks that card first, so the
         // menu and a following Delete agree on what is selected.
-        actions.push(Action::Select(sound.id, SelectMode::Single));
+        actions.push(Action::Select(bin.id, SelectMode::Single));
     }
     if drag_enabled && response.drag_started() {
         let drag_size = match layout {
@@ -7676,7 +7944,7 @@ fn sound_item(
             ItemLayout::List => Vec2::new(ROW_DRAG_WIDTH, ROW_HEIGHT),
         };
         actions.push(Action::DragStart {
-            id: sound.id,
+            id: bin.id,
             size: drag_size,
         });
     }
@@ -7684,10 +7952,10 @@ fn sound_item(
         actions.push(Action::DragStop);
     }
     response.context_menu(|ui| {
-        sound_context_menu(
+        bin_context_menu(
             ui,
-            sound,
-            info,
+            bin,
+            infos,
             libraries,
             selected && selected_count > 1,
             selected_count,
@@ -7698,7 +7966,7 @@ fn sound_item(
     // Name.
     let name = theme::truncate(
         &painter,
-        &sound.name,
+        &bin.name,
         geometry.name_font.clone(),
         geometry.name.width(),
     );
@@ -7707,7 +7975,7 @@ fn sound_item(
         Align2::LEFT_CENTER,
         name,
         geometry.name_font,
-        if missing {
+        if all_missing {
             theme::mix(theme::text(), theme::red(), 0.4)
         } else {
             theme::text()
@@ -7719,23 +7987,24 @@ fn sound_item(
         ui,
         &painter,
         geometry.pill,
-        ui.scope_id().with((geometry.pill_tag, sound.id)),
-        sound,
+        ui.scope_id().with((geometry.pill_tag, bin.id)),
+        bin,
         capture_active,
         geometry.pill_font,
     ) {
-        actions.push(Action::SetHotkey(sound.id));
+        actions.push(Action::SetHotkey(bin.id));
     }
 
-    // RAM / disk / missing chip. Nothing is emitted or stored when `None`.
+    // RAM / disk / arming / missing chip. Nothing is emitted or stored when `None`.
     if let Some(chip) = geometry.chip {
         if let Some(action) = ram_chip(
             ui,
             &painter,
             chip,
-            ui.scope_id().with((geometry.chip_tag, sound.id)),
-            sound,
-            info,
+            ui.scope_id().with((geometry.chip_tag, bin.id)),
+            bin,
+            armed_info,
+            all_missing,
             geometry.chip_font,
             show_ram,
         ) {
@@ -7747,24 +8016,47 @@ fn sound_item(
         ui,
         &painter,
         geometry.close,
-        ui.scope_id().with((geometry.close_tag, sound.id)),
+        ui.scope_id().with((geometry.close_tag, bin.id)),
     );
     if close.clicked() {
-        actions.push(Action::Remove(sound.id));
+        actions.push(Action::Remove(bin.id));
     }
     if close.hovered() {
-        close.on_hover_text("Remove sound");
+        close.on_hover_text("Remove bin");
     }
 
-    if let Some(volume_rect) = geometry.volume {
-        volume::bar(
-            ui,
-            volume_rect,
-            ui.scope_id().with((geometry.volume_tag, sound.id)),
-            sound.volume,
-            |v| actions.push(Action::Volume(sound.id, v)),
-            geometry.volume_compact,
-        );
+    if let Some(area) = geometry.volume {
+        if single {
+            // A one-file bin keeps today's level bar; it edits that file.
+            let member = &bin.members[0];
+            volume::bar(
+                ui,
+                area,
+                ui.scope_id().with((geometry.volume_tag, bin.id)),
+                member.volume,
+                |value| actions.push(Action::Volume(member.id, value)),
+                geometry.volume_compact,
+            );
+        } else {
+            // Volume is per file, so a multi-file card has no single value to
+            // show: the row states the count (and any missing ones) instead.
+            let label = if missing_count > 0 {
+                format!("{} sounds - {missing_count} missing", bin.members.len())
+            } else {
+                format!("{} sounds", bin.members.len())
+            };
+            painter.text(
+                area.left_center(),
+                Align2::LEFT_CENTER,
+                label,
+                theme::ui_font(if geometry.volume_compact { 12.0 } else { 12.5 }),
+                if missing_count > 0 {
+                    theme::amber()
+                } else {
+                    theme::muted()
+                },
+            );
+        }
     }
 
     // Playing progress line. Absent until the total duration is known, so a
@@ -7779,15 +8071,24 @@ fn sound_item(
     }
 
     if response.double_clicked() {
-        actions.push(Action::Rename(sound.id));
+        actions.push(Action::Rename(bin.id));
     }
     // Rows name the decode error instead of the path; cards always show the path.
     // Both are stable strings and only needed while hovered — building them per
     // item per frame was pure waste.
     if response.hovered() {
-        let tooltip = match (layout, &info.error) {
-            (ItemLayout::List, Some(error)) => error.as_str(),
-            _ => sound.path_label.as_str(),
+        let tooltip = if single {
+            match (
+                layout,
+                infos
+                    .get(&bin.members[0].id)
+                    .and_then(|info| info.error.as_deref()),
+            ) {
+                (ItemLayout::List, Some(error)) => error.to_string(),
+                _ => bin.members[0].path_label.clone(),
+            }
+        } else {
+            format!("{} sounds in this bin", bin.members.len())
         };
         response = response.on_hover_text(tooltip);
     }
@@ -7796,10 +8097,10 @@ fn sound_item(
     rect
 }
 
-fn sound_context_menu(
+fn bin_context_menu(
     ui: &mut Ui,
-    sound: &Sound,
-    info: &SoundInfo,
+    bin: &Bin,
+    infos: &HashMap<u64, SoundInfo>,
     libraries: &[Library],
     bulk: bool,
     selected_count: usize,
@@ -7808,9 +8109,9 @@ fn sound_context_menu(
     if bulk {
         // A right-click inside a multi-selection acts on the whole selection.
         if libraries.len() > 1 {
-            ui.menu_button(format!("Move {selected_count} sounds to"), |ui| {
+            ui.menu_button(format!("Move {selected_count} bins to"), |ui| {
                 for library in libraries {
-                    if library.id == sound.library_id {
+                    if library.id == bin.library_id {
                         continue;
                     }
                     if ui.button(&library.name).clicked() {
@@ -7822,7 +8123,7 @@ fn sound_context_menu(
         }
         ui.separator();
         if ui
-            .button(RichText::new(format!("Remove {selected_count} sounds")).color(theme::red()))
+            .button(RichText::new(format!("Remove {selected_count} bins")).color(theme::red()))
             .clicked()
         {
             actions.push(Action::RemoveSelected);
@@ -7831,77 +8132,86 @@ fn sound_context_menu(
         return;
     }
 
+    let single = bin.members.len() == 1;
+
     if ui.button("Play").clicked() {
-        actions.push(Action::Play(sound.id));
+        actions.push(Action::Play(bin.id));
         ui.close();
     }
     if ui.button("Stop").clicked() {
-        actions.push(Action::Stop(sound.id));
+        actions.push(Action::Stop(bin.id));
         ui.close();
     }
     ui.separator();
-    // One entry opens the trim dialog; the dialog is the only place the value
-    // is shown (FR-5.3.17).
-    if ui.button("Set gain...").clicked() {
-        actions.push(Action::SetGain(sound.id));
-        ui.close();
+    // A one-file bin keeps today's direct per-file shortcuts; a multi-file bin's
+    // levels and relinking live in the bin editor.
+    if single {
+        let member = &bin.members[0];
+        if ui.button("Set gain...").clicked() {
+            actions.push(Action::SetGain(member.id));
+            ui.close();
+        }
+        ui.separator();
     }
-    ui.separator();
     if ui.button("Rename...").clicked() {
-        actions.push(Action::Rename(sound.id));
+        actions.push(Action::Rename(bin.id));
         ui.close();
     }
     if ui.button("Set hotkey...").clicked() {
-        actions.push(Action::SetHotkey(sound.id));
+        actions.push(Action::SetHotkey(bin.id));
         ui.close();
     }
-    if sound.hotkey.is_some() && ui.button("Clear hotkey").clicked() {
-        actions.push(Action::ClearHotkey(sound.id));
+    if bin.hotkey.is_some() && ui.button("Clear hotkey").clicked() {
+        actions.push(Action::ClearHotkey(bin.id));
         ui.close();
     }
     if libraries.len() > 1 {
         ui.menu_button("Move to", |ui| {
             for library in libraries {
-                if library.id == sound.library_id {
+                if library.id == bin.library_id {
                     continue;
                 }
                 if ui.button(&library.name).clicked() {
-                    actions.push(Action::MoveSound(sound.id, library.id));
+                    actions.push(Action::MoveBin(bin.id, library.id));
                     ui.close();
                 }
             }
         });
     }
-    if sound.hotkey.is_some() {
+    if bin.hotkey.is_some() {
         ui.separator();
-        if sound.ram {
+        if bin.members.iter().all(|member| member.ram) {
             if ui.button("Play from disk").clicked() {
-                actions.push(Action::ToggleRam(sound.id));
+                actions.push(Action::ToggleRam(bin.id));
                 ui.close();
             }
-            if ui.button("Reload in RAM").clicked() {
-                actions.push(Action::Reload(sound.id));
+            if single && ui.button("Reload in RAM").clicked() {
+                actions.push(Action::Reload(bin.members[0].id));
                 ui.close();
             }
         } else if ui.button("Keep in RAM").clicked() {
-            actions.push(Action::ToggleRam(sound.id));
+            actions.push(Action::ToggleRam(bin.id));
             ui.close();
         }
     }
-    if (info.error.is_some() || info.missing) && ui.button("Locate file...").clicked() {
-        actions.push(Action::Locate(sound.id));
-        ui.close();
-    }
-    if ui.button("Show in Explorer").clicked() {
-        actions.push(Action::ShowInExplorer(sound.id));
-        ui.close();
+    if single {
+        let member = &bin.members[0];
+        let missing = infos.get(&member.id).map(is_missing).unwrap_or(false);
+        if missing && ui.button("Locate file...").clicked() {
+            actions.push(Action::Locate(member.id));
+            ui.close();
+        }
+        if ui.button("Show in Explorer").clicked() {
+            actions.push(Action::ShowInExplorer(member.id));
+            ui.close();
+        }
     }
     ui.separator();
     if ui
         .button(RichText::new("Remove").color(theme::red()))
         .clicked()
     {
-        actions.push(Action::Remove(sound.id));
+        actions.push(Action::Remove(bin.id));
         ui.close();
     }
 }
@@ -8724,24 +9034,31 @@ fn link_output_volumes(cfg: &mut storage::Settings) {
 /// Register every board sound with the playback registry. Startup and config
 /// import both use it, so an imported board is registered exactly like a loaded
 /// one.
-fn register_sounds(playback: &Playback, sounds: &[Sound]) {
-    for sound in sounds {
-        playback.register(sound.id, sound.path.clone(), sound.volume, sound.gain_db);
+fn register_members(playback: &Playback, bins: &[Bin]) {
+    for bin in bins {
+        for member in &bin.members {
+            playback.register(
+                member.id,
+                member.path.clone(),
+                member.volume,
+                member.gain_db,
+            );
+        }
     }
 }
 
-/// Build the runtime tabs/sounds from their storage shape. Returns the warnings
+/// Build the runtime tabs/bins from their storage shape. Returns the warnings
 /// the board produced (invalid or blocked hotkeys) for the caller to log.
 ///
 /// Startup and config import both go through this, so a bundle that imports
 /// builds the same board a restart would. A chord capture refuses is unbindable
-/// here too (F5): the sound is kept, only its binding is dropped.
+/// here too (F5): the bin is kept, only its binding is dropped.
 fn build_board(
     stored: &[storage::LibraryConfig],
     preload_hotkey_sounds: bool,
-) -> (Vec<Library>, Vec<Sound>, Vec<String>) {
+) -> (Vec<Library>, Vec<Bin>, Vec<String>) {
     let mut libraries = Vec::with_capacity(stored.len());
-    let mut sounds = Vec::new();
+    let mut bins = Vec::new();
     let mut warnings = Vec::new();
 
     for library in stored {
@@ -8749,36 +9066,57 @@ fn build_board(
             id: library.id,
             name: library.name.clone(),
         });
-        for sound in &library.sounds {
-            let hotkey = match sound.hotkey.as_deref().map(parse_bindable) {
+        for stored_bin in &library.bins {
+            let hotkey = match stored_bin.hotkey.as_deref().map(parse_bindable) {
                 Some(Ok(hotkey)) => Some(hotkey),
                 Some(Err(err)) => {
-                    warnings.push(format!("Hotkey for \"{}\" is invalid: {err}", sound.name));
+                    warnings.push(format!(
+                        "Hotkey for \"{}\" is invalid: {err}",
+                        stored_bin.name
+                    ));
                     None
                 }
                 None => None,
             };
-            let mut entry = Sound {
-                id: sound.id,
-                name: sound.name.clone(),
-                path: model::resolve_path(&sound.path),
+            let members: Vec<Sound> = stored_bin
+                .sounds
+                .iter()
+                .map(|sound| {
+                    let path = model::resolve_path(&sound.path);
+                    Sound {
+                        id: sound.id,
+                        name: display_name(&path),
+                        path,
+                        volume: sound.volume.clamp(0.0, 1.0),
+                        gain_db: clamp_gain_db(sound.gain_db),
+                        // Only a bound bin can retain anything (FR-5.3.5).
+                        ram: hotkey.is_some() && sound.ram.unwrap_or(preload_hotkey_sounds),
+                        path_label: String::new(),
+                    }
+                })
+                .collect();
+            // Normalize already drops empty bins; a hand-built bundle must not
+            // resurrect one.
+            if members.is_empty() {
+                continue;
+            }
+            let mut entry = Bin {
+                id: stored_bin.id,
+                name: stored_bin.name.clone(),
                 hotkey,
-                volume: sound.volume.clamp(0.0, 1.0),
-                gain_db: clamp_gain_db(sound.gain_db),
-                // Only a bound sound can be retained (FR-5.3.5).
-                ram: hotkey.is_some() && sound.ram.unwrap_or(preload_hotkey_sounds),
                 library_id: library.id,
+                members,
                 search_key: String::new(),
                 hotkey_label: None,
-                path_label: String::new(),
                 flash_until: None,
+                playing_member: None,
             };
             entry.refresh_labels();
-            sounds.push(entry);
+            bins.push(entry);
         }
     }
 
-    (libraries, sounds, warnings)
+    (libraries, bins, warnings)
 }
 
 #[cfg(test)]
@@ -8787,29 +9125,41 @@ mod tests {
 
     use super::*;
 
-    fn bound_sound() -> Sound {
-        let mut sound = Sound {
+    fn bound_member() -> Sound {
+        let mut member = Sound {
             id: 7,
             name: "Airhorn".to_string(),
             path: PathBuf::from("airhorn.wav"),
-            hotkey: Some(Hotkey::parse("Ctrl+1").expect("test hotkey parses")),
             volume: 1.0,
             gain_db: 0.0,
             ram: true,
-            library_id: 1,
-            search_key: String::new(),
-            hotkey_label: None,
             path_label: String::new(),
-            flash_until: None,
         };
-        sound.refresh_labels();
-        sound
+        member.refresh_labels();
+        member
     }
 
-    fn sound_with_id(id: u64) -> Sound {
-        let mut sound = bound_sound();
-        sound.id = id;
-        sound
+    fn bound_bin() -> Bin {
+        let mut bin = Bin {
+            id: 7,
+            name: "Airhorn".to_string(),
+            hotkey: Some(Hotkey::parse("Ctrl+1").expect("test hotkey parses")),
+            library_id: 1,
+            members: vec![bound_member()],
+            search_key: String::new(),
+            hotkey_label: None,
+            flash_until: None,
+            playing_member: None,
+        };
+        bin.refresh_labels();
+        bin
+    }
+
+    fn bin_with_id(id: u64) -> Bin {
+        let mut bin = bound_bin();
+        bin.id = id;
+        bin.members[0].id = id;
+        bin
     }
 
     /// A real file on disk, so `Playable` can stat and lock it. Content is never
@@ -8829,15 +9179,15 @@ mod tests {
         let path = temp_audio_path("undo");
         let playback = Playback::new(Arc::new(Engine::new(1.0, 1.0, 0.0)));
 
-        let mut present = sound_with_id(11);
-        present.path = path.clone();
-        let mut sounds = Vec::new();
+        let mut present = bin_with_id(11);
+        present.members[0].path = path.clone();
+        let mut bins = Vec::new();
         assert_eq!(
-            restore_sounds(
-                &mut sounds,
+            restore_bins(
+                &mut bins,
                 &playback,
                 UndoDelete {
-                    sounds: vec![(present, 0)],
+                    bins: vec![(present, 0)],
                 }
             ),
             vec![11]
@@ -8849,84 +9199,89 @@ mod tests {
         // The old bug judged from the board, which no longer held the sound, so
         // this case came back flagged too. A genuinely absent file still is.
         let gone = std::env::temp_dir().join("sounddeck-test-undo-gone.wav");
-        let mut absent = sound_with_id(12);
-        absent.path = gone;
-        let ids = restore_sounds(
-            &mut sounds,
+        let mut absent = bin_with_id(12);
+        absent.members[0].path = gone;
+        let ids = restore_bins(
+            &mut bins,
             &playback,
             UndoDelete {
-                sounds: vec![(absent, 1)],
+                bins: vec![(absent, 1)],
             },
         );
         assert_eq!(ids, vec![12]);
         assert!(playback.info(12).missing);
-        assert_eq!(sounds.len(), 2, "both sounds are on the board again");
-        assert_eq!(sounds[1].id, 12, "restored at the recorded index");
+        assert_eq!(bins.len(), 2, "both bins are on the board again");
+        assert_eq!(bins[1].id, 12, "restored at the recorded index");
 
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn a_batch_undo_restores_every_sound_at_its_original_index() {
+    fn a_batch_undo_restores_every_bin_at_its_original_index() {
         let playback = Playback::new(Arc::new(Engine::new(1.0, 1.0, 0.0)));
-        let mut sounds = vec![
-            sound_with_id(1),
-            sound_with_id(2),
-            sound_with_id(3),
-            sound_with_id(4),
+        let mut bins = vec![
+            bin_with_id(1),
+            bin_with_id(2),
+            bin_with_id(3),
+            bin_with_id(4),
         ];
-        // Remove 2 and 4, exactly as `remove_sounds` records them.
-        let removed = vec![(sounds.remove(1), 1), (sounds.remove(2), 3)];
-        assert_eq!(sounds.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 3]);
+        // Remove 2 and 4, exactly as `remove_bins` records them.
+        let removed = vec![(bins.remove(1), 1), (bins.remove(2), 3)];
+        assert_eq!(
+            bins.iter().map(|bin| bin.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
 
-        let ids = restore_sounds(&mut sounds, &playback, UndoDelete { sounds: removed });
+        let ids = restore_bins(&mut bins, &playback, UndoDelete { bins: removed });
         assert_eq!(ids, vec![2, 4]);
         assert_eq!(
-            sounds.iter().map(|s| s.id).collect::<Vec<_>>(),
+            bins.iter().map(|bin| bin.id).collect::<Vec<_>>(),
             vec![1, 2, 3, 4],
             "ascending insert order rebuilds the original list"
         );
     }
 
     #[test]
-    fn only_hotkey_sounds_in_the_active_library_are_ram_eligible() {
-        let sound = bound_sound();
-        assert!(ram_eligible(&sound, 1));
+    fn only_hotkey_bins_in_the_active_library_are_ram_eligible() {
+        let bin = bound_bin();
+        assert!(ram_eligible(&bin, 1));
         assert!(
-            !ram_eligible(&sound, 2),
-            "another tab's sounds are never preloaded"
+            !ram_eligible(&bin, 2),
+            "another tab's bins are never preloaded"
         );
-        let mut unbound = bound_sound();
+        let mut unbound = bound_bin();
         unbound.hotkey = None;
         assert!(!ram_eligible(&unbound, 1), "no hotkey, no retention");
     }
 
     #[test]
     fn relinking_rebuilds_the_search_key_and_the_tooltip() {
-        let mut sound = bound_sound();
-        sound.path = PathBuf::from("old").join("Clown_Horn.wav");
-        sound.refresh_labels();
-        assert!(sound.search_key.contains("airhorn"));
-        assert!(sound.search_key.contains("clown_horn"));
-        assert!(sound.path_label.ends_with("Clown_Horn.wav"));
+        let mut bin = bound_bin();
+        bin.members[0].path = PathBuf::from("old").join("Clown_Horn.wav");
+        bin.members[0].name = "Clown_Horn".into();
+        bin.refresh_labels();
+        assert!(bin.search_key.contains("airhorn"), "the bin name matches");
+        assert!(bin.search_key.contains("clown_horn"));
+        assert!(bin.members[0].path_label.ends_with("Clown_Horn.wav"));
 
-        sound.path = PathBuf::from("new").join("Party_Horn.wav");
-        sound.refresh_labels();
+        bin.members[0].path = PathBuf::from("new").join("Party_Horn.wav");
+        bin.members[0].name = "Party_Horn".into();
+        bin.refresh_labels();
         assert!(
-            !sound.search_key.contains("clown_horn"),
+            !bin.search_key.contains("clown_horn"),
             "the old file name must not linger"
         );
-        assert!(sound.search_key.contains("party_horn"));
+        assert!(bin.search_key.contains("party_horn"));
         assert!(
-            sound.path_label.ends_with("Party_Horn.wav"),
+            bin.members[0].path_label.ends_with("Party_Horn.wav"),
             "the card tooltip follows the new path"
         );
 
         // The pill text is cached beside them and follows the binding.
-        assert_eq!(sound.hotkey_label.as_deref(), Some("Ctrl+1"));
-        sound.hotkey = None;
-        sound.refresh_hotkey_label();
-        assert_eq!(sound.hotkey_label, None);
+        assert_eq!(bin.hotkey_label.as_deref(), Some("Ctrl+1"));
+        bin.hotkey = None;
+        bin.refresh_hotkey_label();
+        assert_eq!(bin.hotkey_label, None);
     }
 
     #[test]
@@ -8957,11 +9312,11 @@ mod tests {
         );
         assert_eq!(
             drop_landing(&tabs, &cards, &rows, Pos2::new(25.0, 25.0)),
-            Some(DropLanding::Sound(9))
+            Some(DropLanding::Bin(9))
         );
         assert_eq!(
             drop_landing(&tabs, &cards, &rows, Pos2::new(45.0, 45.0)),
-            Some(DropLanding::Sound(9)),
+            Some(DropLanding::Bin(9)),
             "a list row is the same reorder target a card is"
         );
         assert_eq!(
@@ -9051,77 +9406,74 @@ mod tests {
     }
 
     #[test]
-    fn moving_a_sound_keeps_the_rest_in_order() {
-        let mut sounds = vec![sound_with_id(1), sound_with_id(2), sound_with_id(3)];
+    fn moving_a_bin_keeps_the_rest_in_order() {
+        let mut bins = vec![bin_with_id(1), bin_with_id(2), bin_with_id(3)];
         // Dropping onto id 3 inserts at its pre-removal index, exactly as the old
         // index-based code did.
-        assert!(move_sound_to_id(&mut sounds, 1, 3));
-        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        assert!(move_bin_to_id(&mut bins, 1, 3));
+        let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![2, 3, 1]);
 
+        assert!(!move_bin_to_id(&mut bins, 1, 1), "a self-drop is a no-op");
         assert!(
-            !move_sound_to_id(&mut sounds, 1, 1),
-            "a self-drop is a no-op"
-        );
-        assert!(
-            !move_sound_to_id(&mut sounds, 99, 2),
+            !move_bin_to_id(&mut bins, 99, 2),
             "a stale source is skipped"
         );
         assert!(
-            !move_sound_to_id(&mut sounds, 2, 99),
+            !move_bin_to_id(&mut bins, 2, 99),
             "a stale target is skipped"
         );
-        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![2, 3, 1], "skipped drops never reorder");
     }
 
     #[test]
     fn a_block_dropped_on_itself_does_not_move() {
-        let mut sounds = vec![
-            sound_with_id(1),
-            sound_with_id(2),
-            sound_with_id(3),
-            sound_with_id(4),
+        let mut bins = vec![
+            bin_with_id(1),
+            bin_with_id(2),
+            bin_with_id(3),
+            bin_with_id(4),
         ];
         assert!(
-            !move_block_to_id(&mut sounds, &[2, 3], 3),
+            !move_block_to_id(&mut bins, &[2, 3], 3),
             "the target is inside the block"
         );
-        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4], "the board is untouched");
     }
 
     #[test]
     fn a_block_dragged_right_lands_after_the_target() {
-        let mut sounds = vec![
-            sound_with_id(1),
-            sound_with_id(2),
-            sound_with_id(3),
-            sound_with_id(4),
+        let mut bins = vec![
+            bin_with_id(1),
+            bin_with_id(2),
+            bin_with_id(3),
+            bin_with_id(4),
         ];
-        assert!(move_block_to_id(&mut sounds, &[1, 2], 4));
-        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        assert!(move_block_to_id(&mut bins, &[1, 2], 4));
+        let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![3, 4, 1, 2]);
     }
 
     #[test]
     fn a_block_dragged_left_lands_before_the_target() {
-        let mut sounds = vec![
-            sound_with_id(1),
-            sound_with_id(2),
-            sound_with_id(3),
-            sound_with_id(4),
+        let mut bins = vec![
+            bin_with_id(1),
+            bin_with_id(2),
+            bin_with_id(3),
+            bin_with_id(4),
         ];
-        assert!(move_block_to_id(&mut sounds, &[3, 4], 1));
-        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        assert!(move_block_to_id(&mut bins, &[3, 4], 1));
+        let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![3, 4, 1, 2]);
     }
 
     #[test]
     fn a_block_with_a_stale_target_is_skipped() {
-        let mut sounds = vec![sound_with_id(1), sound_with_id(2), sound_with_id(3)];
-        assert!(!move_block_to_id(&mut sounds, &[1, 2], 99));
-        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        let mut bins = vec![bin_with_id(1), bin_with_id(2), bin_with_id(3)];
+        assert!(!move_block_to_id(&mut bins, &[1, 2], 99));
+        let ids: Vec<u64> = bins.iter().map(|bin| bin.id).collect();
         assert_eq!(ids, vec![1, 2, 3], "a stale drop never reorders");
     }
 
@@ -9177,18 +9529,18 @@ mod tests {
 
     #[test]
     fn unbinding_clears_the_hotkey_and_ram_preload() {
-        let mut sound = bound_sound();
-        let dropped = unbind(&mut sound).map(|hotkey| hotkey.label());
+        let mut bin = bound_bin();
+        let dropped = unbind(&mut bin).map(|hotkey| hotkey.label());
         assert_eq!(dropped, Some("Ctrl+1".to_string()));
-        assert_eq!(sound.hotkey, None);
-        assert!(!sound.ram);
-        assert_eq!(
-            sound.hotkey_label, None,
-            "the pill text follows the binding"
+        assert_eq!(bin.hotkey, None);
+        assert!(
+            bin.members.iter().all(|member| !member.ram),
+            "every member loses its preload flag"
         );
-        // Unbinding a sound that has no hotkey is a no-op, never a panic.
-        assert_eq!(unbind(&mut sound), None);
-        assert_eq!(sound.hotkey, None);
+        assert_eq!(bin.hotkey_label, None, "the pill text follows the binding");
+        // Unbinding a bin that has no hotkey is a no-op, never a panic.
+        assert_eq!(unbind(&mut bin), None);
+        assert_eq!(bin.hotkey, None);
     }
 
     /// One bulk import must claim each file once and hand out fresh ids, without
@@ -9219,81 +9571,99 @@ mod tests {
 
     /// An imported bundle builds the same board a restart would: paths resolve
     /// against the app folder, RAM follows a binding only, and a hand-edited
-    /// hotkey becomes a warning instead of a lost sound.
+    /// hotkey becomes a warning instead of a lost bin.
     #[test]
     fn an_imported_board_rebuilds_like_startup() {
         let stored = vec![storage::LibraryConfig {
             id: 3,
             name: "Main".into(),
-            sounds: vec![
-                storage::SoundConfig {
+            bins: vec![
+                storage::BinConfig {
                     id: 1,
                     name: "Bound".into(),
-                    path: "audio/bound.wav".into(),
                     hotkey: Some("Ctrl+1".into()),
-                    volume: 2.0,
-                    gain_db: 40.0,
-                    ram: None,
+                    sounds: vec![storage::SoundConfig {
+                        id: 11,
+                        path: "audio/bound.wav".into(),
+                        volume: 2.0,
+                        gain_db: 40.0,
+                        ram: None,
+                    }],
                 },
-                storage::SoundConfig {
+                storage::BinConfig {
                     id: 2,
                     name: "Broken".into(),
-                    path: "audio/broken.wav".into(),
                     hotkey: Some("Ctrl+Nope".into()),
-                    volume: 0.5,
-                    gain_db: 0.0,
-                    ram: Some(true),
+                    sounds: vec![storage::SoundConfig {
+                        id: 12,
+                        path: "audio/broken.wav".into(),
+                        volume: 0.5,
+                        gain_db: 0.0,
+                        ram: Some(true),
+                    }],
                 },
             ],
         }];
 
-        let (libraries, sounds, warnings) = build_board(&stored, true);
+        let (libraries, bins, warnings) = build_board(&stored, true);
 
         assert_eq!(libraries.len(), 1);
         assert_eq!(libraries[0].id, 3);
-        assert_eq!(sounds.len(), 2, "a bad hotkey never drops the sound");
-        assert_eq!(sounds[0].path, model::resolve_path("audio/bound.wav"));
-        assert_eq!(sounds[0].library_id, 3);
-        assert_eq!(sounds[0].volume, 1.0, "volumes are clamped on the way in");
+        assert_eq!(bins.len(), 2, "a bad hotkey never drops the bin");
         assert_eq!(
-            sounds[0].gain_db, SOUND_GAIN_MAX_DB,
+            bins[0].members[0].path,
+            model::resolve_path("audio/bound.wav")
+        );
+        assert_eq!(bins[0].library_id, 3);
+        assert_eq!(
+            bins[0].members[0].volume, 1.0,
+            "volumes are clamped on the way in"
+        );
+        assert_eq!(
+            bins[0].members[0].gain_db, SOUND_GAIN_MAX_DB,
             "trims are clamped on the way in"
         );
-        assert!(sounds[0].ram, "a bound sound follows the preload default");
-        assert!(!sounds[0].search_key.is_empty());
-        assert!(sounds[1].hotkey.is_none());
-        assert!(!sounds[1].ram, "no binding, no retention");
+        assert!(
+            bins[0].members[0].ram,
+            "a bound member follows the preload default"
+        );
+        assert!(!bins[0].search_key.is_empty());
+        assert!(bins[1].hotkey.is_none());
+        assert!(!bins[1].members[0].ram, "no binding, no retention");
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Broken"), "{warnings:?}");
 
-        // With the global preload off, a sound without a hotkey stays on disk.
-        let (_, sounds, _) = build_board(&stored, false);
-        assert!(!sounds[0].ram);
+        // With the global preload off, a member without a binding stays on disk.
+        let (_, bins, _) = build_board(&stored, false);
+        assert!(!bins[0].members[0].ram);
     }
 
     /// A blocked chord that arrives through a hand-edited config is unbound, and
-    /// the sound itself is kept: capture refuses the same chord (F5).
+    /// the bin itself is kept: capture refuses the same chord (F5).
     #[test]
-    fn a_stored_blocked_chord_is_unbound_and_the_sound_kept() {
+    fn a_stored_blocked_chord_is_unbound_and_the_bin_kept() {
         let stored = vec![storage::LibraryConfig {
             id: 1,
             name: "Main".into(),
-            sounds: vec![storage::SoundConfig {
+            bins: vec![storage::BinConfig {
                 id: 1,
                 name: "Paste".into(),
-                path: "audio/paste.wav".into(),
                 hotkey: Some("Ctrl+V".into()),
-                volume: 1.0,
-                gain_db: 0.0,
-                ram: Some(true),
+                sounds: vec![storage::SoundConfig {
+                    id: 1,
+                    path: "audio/paste.wav".into(),
+                    volume: 1.0,
+                    gain_db: 0.0,
+                    ram: Some(true),
+                }],
             }],
         }];
 
-        let (_, sounds, warnings) = build_board(&stored, true);
+        let (_, bins, warnings) = build_board(&stored, true);
 
-        assert_eq!(sounds.len(), 1, "only the binding is dropped");
-        assert_eq!(sounds[0].hotkey, None);
-        assert!(!sounds[0].ram, "no binding, no retention");
+        assert_eq!(bins.len(), 1, "only the binding is dropped");
+        assert_eq!(bins[0].hotkey, None);
+        assert!(!bins[0].members[0].ram, "no binding, no retention");
         assert_eq!(warnings.len(), 1);
         assert!(
             warnings[0].contains("Ctrl+V is a system shortcut and can't be used"),
@@ -9302,15 +9672,22 @@ mod tests {
     }
 
     #[test]
-    fn new_sound_ids_start_past_everything_on_the_board() {
-        let empty: Vec<Sound> = Vec::new();
-        assert_eq!(free_sound_id(&empty, 1), 1);
-        let sounds = vec![sound_with_id(4), sound_with_id(9)];
-        assert_eq!(free_sound_id(&sounds, 1), 10, "past the highest id");
+    fn new_bin_ids_start_past_everything_on_the_board() {
+        let empty: Vec<Bin> = Vec::new();
+        assert_eq!(free_bin_id(&empty, 1), 1);
+        assert_eq!(free_member_id(&empty, 1), 1);
+
+        let bins = vec![bin_with_id(4), bin_with_id(9)];
+        assert_eq!(free_bin_id(&bins, 1), 10, "past the highest bin id");
         assert_eq!(
-            free_sound_id(&sounds, 20),
+            free_bin_id(&bins, 20),
             20,
             "the counter wins when it is already ahead"
+        );
+        assert_eq!(
+            free_member_id(&bins, 1),
+            10,
+            "member ids are tracked separately"
         );
     }
 
@@ -9918,21 +10295,21 @@ mod tests {
         assert!(library_removal_note(0).is_none(), "nothing to count");
         assert_eq!(
             library_removal_note(1).as_deref(),
-            Some("removed 1 sound from the board")
+            Some("removed 1 bin from the board")
         );
         assert_eq!(
             library_removal_note(4).as_deref(),
-            Some("removed 4 sounds from the board")
+            Some("removed 4 bins from the board")
         );
 
         assert_eq!(library_deleted_line("Temp", None), "Deleted \"Temp\"");
         assert_eq!(
             library_deleted_line("Temp", library_removal_note(2).as_deref()),
-            "Deleted \"Temp\" - removed 2 sounds from the board"
+            "Deleted \"Temp\" - removed 2 bins from the board"
         );
         assert_eq!(
-            library_deleted_line("Temp", Some("moved 3 sounds to \"Main\"")),
-            "Deleted \"Temp\" - moved 3 sounds to \"Main\""
+            library_deleted_line("Temp", Some("moved 3 bins to \"Main\"")),
+            "Deleted \"Temp\" - moved 3 bins to \"Main\""
         );
     }
 }

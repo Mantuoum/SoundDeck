@@ -151,7 +151,7 @@ pub fn import(base: &Path, warnings: &mut Vec<String>) -> Option<Loaded> {
         vec![LibraryConfig {
             id: 1,
             name: "Main".into(),
-            sounds: Vec::new(),
+            bins: Vec::new(),
         }]
     } else {
         legacy
@@ -160,7 +160,7 @@ pub fn import(base: &Path, warnings: &mut Vec<String>) -> Option<Loaded> {
             .map(|library| LibraryConfig {
                 id: library.id,
                 name: library.name.clone(),
-                sounds: Vec::new(),
+                bins: Vec::new(),
             })
             .collect()
     };
@@ -177,15 +177,20 @@ pub fn import(base: &Path, warnings: &mut Vec<String>) -> Option<Loaded> {
             fallback_id
         };
         if let Some(library) = libraries.iter_mut().find(|library| library.id == target_id) {
-            library.sounds.push(super::SoundConfig {
+            // The legacy card was one file: it becomes a one-file bin that keeps
+            // the id, name and hotkey.
+            library.bins.push(super::BinConfig {
                 id: sound.id,
                 name: sound.name.clone(),
-                path: sound.path.clone(),
                 hotkey: sound.hotkey.clone(),
-                volume: sound.volume,
-                // The legacy config predates the trim: unity, like any new sound.
-                gain_db: 0.0,
-                ram: sound.ram,
+                sounds: vec![super::SoundConfig {
+                    id: sound.id,
+                    path: sound.path.clone(),
+                    volume: sound.volume,
+                    // The legacy config predates the trim: unity, like any new sound.
+                    gain_db: 0.0,
+                    ram: sound.ram,
+                }],
             });
             imported_sounds += 1;
         }
@@ -195,7 +200,7 @@ pub fn import(base: &Path, warnings: &mut Vec<String>) -> Option<Loaded> {
         version: super::LIBRARIES_VERSION,
         libraries,
     };
-    file.normalize();
+    let _ = file.normalize();
 
     let active_library = if file
         .libraries

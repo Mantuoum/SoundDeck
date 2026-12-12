@@ -34,6 +34,7 @@
 //! event per load or failure) and `poll_events` drains the event queue every
 //! frame, including while the window is hidden.
 
+pub mod bins;
 mod lock;
 pub mod policy;
 
