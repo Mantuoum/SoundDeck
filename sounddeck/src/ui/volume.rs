@@ -1,8 +1,9 @@
 //! One logarithmic volume curve and one slim volume control for the whole app.
 //!
 //! Stored values are linear amplitude (`0..1`); slider positions are mapped to
-//! −60…0 dBFS so the track matches perceived loudness. Cards and Settings rows
-//! share this bar so clamping, formatting, scrolling and tooltips stay identical.
+//! −60…0 dBFS so the track matches perceived loudness. Sound cards and the loop
+//! card share this bar so clamping, formatting, scrolling and tooltips stay
+//! identical (Settings uses `theme::accent_slider` instead).
 
 use eframe::egui::{Align2, CornerRadius, Id, Pos2, Rect, Sense, Ui, Vec2};
 
@@ -61,7 +62,7 @@ pub fn from_position(position: f32) -> f32 {
 }
 
 /// Fixed-width percentage for a slider position. A non-finite position renders
-/// as "0 %" — never "NaN%" in the UI.
+/// as `"  0%"` (three-wide field) — never `NaN%` in the UI.
 pub fn percent_text(position: f32) -> String {
     let position = if position.is_finite() {
         position.clamp(0.0, 1.0)

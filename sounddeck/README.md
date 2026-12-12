@@ -38,12 +38,14 @@ live in `config/` next to the executable.
 - **System chords are refused**: `Ctrl+C/V/X/A/Z/Y`, `Ctrl+O/F/L/,,/Q`, `Delete`, `Space`,
   `F2` and `Alt+F4` come back as `Ctrl+C is a system shortcut and can't be used` and
   nothing is saved. A blocked chord hand-edited into `libraries.json` is dropped at
-  startup with a warning — the sound stays, it just has no hotkey.
+  startup with a warning — the sound stays, it just has no hotkey. `Esc` and `Ctrl+Tab`
+  are not in that set: `Esc` cannot be captured (it cancels the dialog), and `Ctrl+Tab`
+  can be bound even when tab cycling is on — both actions then fire.
 - **One owner per combination**: the hotkey picker refuses a chord that is already used
   by another sound or by `Stop all`, and names the owner. If a duplicate appears another
-  way (a hand-edited config, or a new stop-all key), the sound loses its hotkey with a
-  warning in the log — it still plays on click, it just has no hotkey and no RAM preload
-  any more.
+  way (a hand-edited config), `Stop all` keeps the chord first and, among sounds, the one
+  higher in the tab keeps it; the loser loses its hotkey with a warning in the log — it
+  still plays on click, it just has no hotkey and no RAM preload any more.
 - **Stop-all hotkey** (off by default): enable it in Settings → Playback → Hotkeys and
   set the key there (the same capture dialog as a sound hotkey). The sidebar then shows a
   compact **Stop all** button; the key works while hidden and still reaches the focused app.
@@ -52,7 +54,8 @@ live in `config/` next to the executable.
   The **RAM budget** slider in Settings → Playback → Memory sets how much decoded audio
   may stay resident (16–512 MB, default 32). One sound may use the whole budget, up to
   128 MB. Raising the budget lets longer files preload; lowering it drops the least
-  recently used buffers.
+  recently used buffers. A sound that is currently playing is never cut to make room, so
+  the cache can sit over a freshly lowered budget until the next sound loads.
 - **A file with an unreadable header still gets its chance**: when the container cannot
   report a length, SoundDeck decodes it up to the limit and decides on the real size.
   If it fits, it preloads; if not, it streams.
@@ -72,7 +75,8 @@ live in `config/` next to the executable.
   The chosen device is remembered. It comes back when it is plugged in again.
   **None (silent)** is a real choice, not a missing device: that slot
   goes quiet immediately, stays quiet after a restart, and is never swapped for another
-  device behind your back.
+  device behind your back. The two slots cannot share one device: picking a device the
+  other slot already has is refused, and that slot keeps the device it had.
 - **Master gain** in dB (`0` to `+12 dB`, default `0 dB`) applied to both
   outputs. Right-click the slider to reset it to `0.0 dB`. It can be hidden from the
   sidebar in Settings → Window.
@@ -85,11 +89,14 @@ live in `config/` next to the executable.
 - **Peak meter** in the sidebar with a `-60` to `0 dBFS` scale, one full-width
   bar per output, zone colours, and a peak-hold marker.
 - Only sounds with a hotkey can be kept in RAM.
-  - Global `Load hotkey sounds into RAM` switch in Settings → Playback → Memory.
+  - The global `Load hotkey sounds into RAM` switch in Settings → Playback → Memory sets
+    the default and applies it to every eligible sound in the active library. It shows
+    **partly on** when the per-sound chips disagree, and stays usable on an empty board
+    (it then edits the default for the next hotkey sound).
   - `RAM budget` slider there sets the total the cache may use (16–512 MB, default 32).
   - Per-sound `RAM` / `DISK` chip overrides that sound until the next global toggle.
   - Toolbar pill mirrors the state: `RAM`, `DISK`, or `MIXED`; click it to toggle.
-  - Disk mode decodes on trigger, plays, and releases the samples.
+  - Disk mode streams the file on each trigger and keeps nothing in RAM afterwards.
 - Themes are editable JSON files in `config/themes/` — one `<id>.json` per theme with
   `name`, an optional `light` flag, then one key per colour as `"#RRGGBB"`. Graphite is
   the default and the fallback for any missing token; every colour (including the accent)
@@ -112,11 +119,11 @@ live in `config/` next to the executable.
 - System tray. **Double-click the tray icon to show or hide SoundDeck**; right-click
   for Show/Hide, Stop all, Quit. Minimizing follows Settings → Window (taskbar by
   default; enable **Minimize to tray** to hide instead). **Close quits the app.**
-- The sidebar compacts automatically below 620 px window height: the dB scale and
+- The sidebar compacts automatically below 620 px of sidebar height: the dB scale and
   developer credit are hidden. When the loop player is visible on a short window, the
   Monitor/Cable captions also collapse so the meters stay in view.
-- One instance per executable path. Launching the same exe again focuses the
-  window that is already open (including one hidden in the tray).
+- One instance per executable path. Launching the same exe again brings the running
+  window back — including one hidden in the tray — and focuses it.
 - Settings screen (`Ctrl+,` or the Settings button): full-window **Playback /
   Appearance / Window / General** tabs. Changes apply immediately and save automatically.
 
@@ -124,12 +131,12 @@ live in `config/` next to the executable.
 
 The Settings button (or `Ctrl+,`) replaces the soundboard with a full-window view.
 The rail on the left switches tabs. The status bar stays available. On a wide window the
-editable settings sit in the main column. Read-only status (cache,
-About, Support) sits in a second column. On a narrow window those panels move under the main
-column.
+editable settings sit in the main column, and **Playback** and **General** also show
+read-only status (cache; About and Support) in a second column. On a narrow window those
+panels move under the main column. **Appearance** and **Window** are single-column.
 
 - **Playback** — **Looping** (enable, choose the file, send it to Monitor and/or Cable),
-  **Memory** (load hotkey sounds into RAM, show the RAM state, RAM budget) and
+  **Memory** (the RAM switch, show the RAM state, RAM budget) and
   **Hotkeys** (stop-all switch plus the key row).
 - **Appearance** — theme, reload themes, Animate the interface.
 - **Window** — minimize-to-tray, whether the sidebar shows the master gain, and
@@ -205,7 +212,7 @@ dropdown first. There is no Save button; changes apply immediately.
 ```
 SoundDeck.exe
 config/
-  settings.json     window, devices, volumes, theme, layout, active tab, loop file
+  settings.json     board, devices, volumes, theme, layout, active tab, loop file
   libraries.json    tabs and the sounds registered in each tab
   themes/           one JSON palette per theme
 ```
@@ -248,6 +255,9 @@ plays. Use Ctrl/Alt/plain keys for anything you press live.
 
 Windows does not expose mouse buttons through this path. The hook cannot see keystrokes
 aimed at elevated windows, and some security/anti-cheat tools may block keyboard hooks.
+**Simulated keystrokes count**: a macro program, a Stream Deck or anything else that sends
+input through `SendInput` triggers a bound hotkey exactly like a real key press. That is
+deliberate — macro pads are a normal way to run a soundboard.
 
 ## Accessibility
 
@@ -270,7 +280,8 @@ Made by [Mantum](https://youtube.com/@mantu_um) —
 
 ## License
 
-MIT. See [`LICENSE`](../LICENSE) at the repository root.
+MIT. See the `LICENSE` file that ships beside the executable (in the repository it is at
+the root: `../LICENSE`).
 
 ## Diagnostics
 
@@ -287,13 +298,15 @@ it in the terminal).
 `%TEMP%\sounddeck-stats.log` every five seconds.
 
 If the app ever closes without warning, `crash.log` next to the executable has
-the thread, message and source location.
+the thread, message and source location. If that folder is not writable, the log goes to
+`%TEMP%\sounddeck-crash.log` instead; it restarts (is truncated) past 64 KiB.
 
 ## Developers
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the module map, audio pipeline, storage
-rules, concurrency invariants and "where to change what" notes, and
-[`../SPEC.md`](../SPEC.md) for the behavioural contract and performance budgets.
+In the repository, [`ARCHITECTURE.md`](ARCHITECTURE.md) has the module map, audio pipeline,
+storage rules, concurrency invariants and "where to change what" notes, and
+[`../SPEC.md`](../SPEC.md) is the behavioural contract and performance budgets. Neither
+file ships in the release zip.
 
 ## Third-party
 

@@ -100,7 +100,23 @@ impl Default for LegacyConfig {
 /// which the caller then keeps collecting for the normal load.
 pub fn import(base: &Path, warnings: &mut Vec<String>) -> Option<Loaded> {
     let legacy_path = base.join(CONFIG_FILE);
-    let text = fs::read_to_string(&legacy_path).ok()?;
+    let text = match fs::read_to_string(&legacy_path) {
+        Ok(text) => text,
+        // No legacy file is the normal fresh install: nothing to import and
+        // nothing to report.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        // A file that exists but cannot be read (permissions, a lock, invalid
+        // UTF-8) must not disappear silently: report it and leave it untouched,
+        // so the next launch can still import it (FR-5.11.6, FR-5.12.4).
+        Err(err) => {
+            warnings.push(format!(
+                "{} could not be read ({err}). It was left unchanged; the old board \
+                 will be imported once it is readable.",
+                io::file_label(&legacy_path)
+            ));
+            return None;
+        }
+    };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
 
     let legacy: LegacyConfig = match serde_json::from_str(text) {
@@ -291,6 +307,27 @@ mod tests {
             "active_library": 1,
         })
         .to_string()
+    }
+
+    #[test]
+    fn an_unreadable_legacy_file_is_reported_and_left_in_place() {
+        let base = test_dir("migrate-unreadable");
+        // A directory where the legacy file should be: it exists, so the import
+        // is attempted, but it cannot be read as text.
+        fs::create_dir(base.join(CONFIG_FILE)).unwrap();
+
+        let mut warnings = Vec::new();
+        assert!(import(&base, &mut warnings).is_none());
+
+        assert!(
+            warnings.iter().any(|w| w.contains("could not be read")),
+            "a failed read must be reported, got {warnings:?}"
+        );
+        assert!(
+            base.join(CONFIG_FILE).is_dir(),
+            "the unreadable file is left untouched so a later launch can retry"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

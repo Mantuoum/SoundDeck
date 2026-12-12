@@ -58,9 +58,10 @@ impl BundleError {
     }
 }
 
-/// A relative path may not contain `..`: a bundle would otherwise plant sounds
-/// anywhere on the disk. Absolute paths stay allowed (audio outside the app
-/// folder is legitimate).
+/// A relative path may not contain `..`: an imported bundle would otherwise
+/// point the app at audio anywhere on the disk. Absolute paths stay allowed
+/// (audio outside the app folder is legitimate). Nothing is written — the app
+/// never creates audio files; this guards reads.
 fn escapes_app_folder(path: &str) -> bool {
     let path = Path::new(path.trim());
     if path.is_absolute() {
@@ -137,6 +138,13 @@ pub fn parse(text: &str) -> Result<Bundle, BundleError> {
     fix_active_library(&mut settings, &libraries.libraries);
 
     // Checked after normalization, which never rewrites a path.
+    if let Some(path) = settings
+        .loop_path
+        .as_deref()
+        .filter(|path| escapes_app_folder(path))
+    {
+        return Err(BundleError::EscapingPath(path.to_string()));
+    }
     if let Some(path) = libraries
         .libraries
         .iter()
@@ -311,6 +319,19 @@ mod tests {
         assert!(parse(&bundle("audio/inner.wav")).is_ok());
         assert!(parse(&bundle("audio\\\\..\\\\inner.wav")).is_err());
         assert!(parse(&bundle("C:\\\\Music\\\\elsewhere.wav")).is_ok());
+    }
+
+    #[test]
+    fn a_loop_path_that_climbs_out_of_the_app_folder_is_refused() {
+        let text = format!(
+            "{{\"app\": \"sounddeck\", \"bundle\": {BUNDLE_VERSION}, \
+              \"settings\": {{\"loop_path\": \"../../x.wav\"}}, \
+              \"libraries\": {{\"libraries\": [{{\"id\": 1, \"name\": \"Main\", \"sounds\": []}}]}}}}"
+        );
+        assert_eq!(
+            parse(&text).err(),
+            Some(BundleError::EscapingPath("../../x.wav".into()))
+        );
     }
 
     #[test]

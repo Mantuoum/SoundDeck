@@ -9,19 +9,20 @@
 //!
 //! # Locking
 //!
-//! `state` is the only lock here, and the order is UI → `state` → the engine's
-//! mixer. So no engine call ever happens while a `state` guard is alive: each
+//! `state` and `caps` are the only locks here. The order is UI → `caps`/`state` →
+//! the engine's mixer, and no engine call ever happens while a guard is alive: each
 //! method snapshots what it needs under the lock, drops the guard, and only then
 //! talks to the engine.
 //!
 //! # The trigger path
 //!
-//! [`Playback::play`] runs on the UI or the hotkey thread, so it does no container
-//! probing. It starts a stream with the duration it already knows and lets a
-//! one-shot `sounddeck-probe` worker fill that in for the next trigger; progress
-//! simply stays unknown until then (the engine clamps it safely). The one disk
-//! call left on that path is the `stat` that says the file is gone, because the
-//! user has to be told.
+//! [`Playback::play`] runs on the UI or the hotkey thread. It starts a stream with
+//! the duration it already knows and lets a one-shot `sounddeck-probe` worker fill
+//! that in for the next trigger; progress stays unknown until then (the engine
+//! clamps it safely). Three disk touches remain on that path: the `stat` that says
+//! the file is gone (the user has to be told), a retry of a stale read-lock handle,
+//! and the container open/probe inside `stream::spawn_once` — the last one is a
+//! known synchronous gap (SPEC NFR-8.3.1) and a `plan.md` item.
 //!
 //! # Channels
 //!
@@ -401,14 +402,26 @@ impl Playback {
         }
     }
 
-    /// Enable or disable keeping this sound in RAM.
+    /// Enable or disable keeping this sound in RAM — a user action.
     ///
-    /// Re-enabling is a fresh attempt, so a previous refusal or decode failure is
-    /// dropped. A call that does not change the flag (the tab-switch sync
-    /// re-asserts it on every switch) is a no-op: clearing those verdicts there
-    /// would decode the same unfittable file again and log the same line again on
-    /// every switch.
+    /// Turning retention on is a fresh attempt, so a previous refusal or decode
+    /// failure is dropped. The passive re-assert done by the tab-switch sync must
+    /// use [`Playback::sync_retain`] instead, which keeps those verdicts.
     pub fn set_retain(&self, id: u64, retain: bool) {
+        self.apply_retain(id, retain, true);
+    }
+
+    /// Re-assert retention without treating it as a fresh attempt.
+    ///
+    /// The tab-switch sync calls this: leaving a library releases its buffers,
+    /// and returning queues a decode only for a sound that has no verdict. A
+    /// refusal or a decode failure therefore survives a round trip, so A→B→A
+    /// cannot re-decode the same unfittable file and log the same line again.
+    pub fn sync_retain(&self, id: u64, retain: bool) {
+        self.apply_retain(id, retain, false);
+    }
+
+    fn apply_retain(&self, id: u64, retain: bool, fresh_attempt: bool) {
         let mut job = None;
         {
             let Ok(mut state) = self.state.lock() else {
@@ -420,7 +433,7 @@ impl Playback {
             let was_retained = entry.retain;
             entry.retain = retain;
             if retain {
-                if !was_retained {
+                if fresh_attempt && !was_retained {
                     entry.refused = None;
                     entry.error = None;
                 }
@@ -447,10 +460,15 @@ impl Playback {
                 // `loading` is already false, so the stale job cannot wedge it.
                 // Only a decode in flight needs it — bumping on every tab switch
                 // (which re-asserts this flag) would throw away a live probe.
+                //
+                // `refused`/`error` are verdicts about the file and stay until an
+                // explicit Reload or a real change. `pending_play` belongs to the
+                // attempt being dropped: a later decode must never replay a
+                // trigger the user made before retention was switched off.
                 let invalidate = entry.loading;
                 entry.samples = None;
                 entry.loading = false;
-                entry.refused = None;
+                entry.pending_play = false;
                 if invalidate {
                     entry.generation += 1;
                 }
@@ -504,6 +522,9 @@ impl Playback {
             entry.refused = None;
             entry.duration = None;
             entry.probe_pending = false;
+            // A reload is a fresh attempt; a trigger that was waiting for the
+            // previous attempt must not fire on this one.
+            entry.pending_play = false;
             entry.generation += 1;
             entry.loading = true;
             entry.missing = !entry.path.is_file();
@@ -666,7 +687,8 @@ impl Playback {
     ///
     /// One detached worker at a time per sound: `probe_pending` deduplicates, and
     /// it is cleared here (before the generation check) so a stale probe never
-    /// wedges the flag.
+    /// wedges the flag. Only a successful `Some` result is cached; a container
+    /// that reports nothing is probed again on the next trigger (plan.md).
     fn spawn_probe(&self, id: u64, path: PathBuf, generation: u64) {
         let state = self.state.clone();
         let events = self.events_tx.clone();
@@ -1366,6 +1388,44 @@ mod tests {
         assert!(
             !playback.info(61).loading,
             "the entry must not look stuck mid-decode"
+        );
+        drop(playback);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_verdict_survives_a_library_round_trip() {
+        let dir = temp_dir("verdict-round-trip");
+        let path = dir.join("broken.wav");
+        fs::write(&path, b"not an audio file at all").unwrap();
+
+        let engine = Arc::new(Engine::new(1.0, 1.0, 0.0));
+        let playback = Playback::new(engine);
+        playback.register(71, path, 1.0, 0.0);
+        playback.set_retain(71, true);
+        let events = wait_for_events(&playback, Duration::from_secs(5));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, PlaybackEvent::Failed { .. })),
+            "the first attempt must report the failure, got {events:?}"
+        );
+
+        // Leaving the library releases the buffers; coming back re-asserts
+        // retention. The verdict must survive that round trip.
+        playback.sync_retain(71, false);
+        playback.sync_retain(71, true);
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !playback
+                .poll_events()
+                .iter()
+                .any(|event| matches!(event, PlaybackEvent::Failed { .. })),
+            "a tab round trip must not decode the same broken file again"
+        );
+        assert!(
+            playback.info(71).error.is_some(),
+            "the failure stays visible on the card"
         );
         drop(playback);
         let _ = fs::remove_dir_all(dir);

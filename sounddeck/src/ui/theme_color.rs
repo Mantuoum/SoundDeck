@@ -1,4 +1,5 @@
-//! Small colour helpers shared by the theme defaults and the Markdown parser.
+//! Small colour helpers shared by the theme defaults, the JSON and Markdown parsers
+//! (`theme_file`) and `theme::mix`.
 
 use eframe::egui::Color32;
 

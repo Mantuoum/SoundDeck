@@ -1,4 +1,4 @@
-# SoundDeck â€” Developer Architecture
+# SoundDeck — Developer Architecture
 
 This is the developer guide for SoundDeck: what each part of the code does, how the
 pieces talk to each other, and where to change things. It assumes you know Rust basics
@@ -26,7 +26,7 @@ service. Everything lives beside the executable.
 | Audio device I/O | `src/audio/wasapi.rs` | Device enumeration and render threads |
 | Mixer | `src/audio/engine.rs` | Voices, loop, rings, gains, metering |
 | Decoding | `src/audio/reader.rs` | One Symphonia reader for preload, loop and one-shot streams |
-| Decoding (full) | `src/audio/decode.rs` | Collect the reader into RAM, preload only |
+| Decoding (full) | `src/audio/decode.rs` | `--diag`/test path: collect the reader into RAM |
 | Streaming | `src/audio/stream.rs` | Loop and one-shot decoder threads, chunk channel |
 | Resampling | `src/audio/resample.rs` | Stateful 48 kHz stereo conversion |
 | Storage | `src/storage/*` | JSON schemas, atomic writes, backups, migration |
@@ -52,8 +52,8 @@ service. Everything lives beside the executable.
 
 ### Preload cache and memory limits (`playback/policy.rs`, `playback/mod.rs`)
 
-- Retained decoded audio: the **RAM budget** (default **32 MB**, range 16â€“512 MB, set
-  in Settings â†’ Playback â†’ Memory), **16 sounds**, and **one sound may use the whole
+- Retained decoded audio: the **RAM budget** (default **32 MB**, range 16–512 MB, set
+  in Settings → Playback → Memory), **16 sounds**, and **one sound may use the whole
   budget** but never more than 128 MB.
 - `policy::Caps` holds every cap, derived once from the budget
   (`Caps::from_budget_mb`). The loader, the eviction plan and the UI readout all use
@@ -70,36 +70,41 @@ service. Everything lives beside the executable.
   `SoundCap`/`ByteCap` only; a sound that is too big on its own, a process at its
   ceiling, or a decoder that produced nothing is refused with **no victims**, so one
   unfittable file cannot dump a preload batch that has already loaded (skip-and-continue).
-  The refusal is reported once per verdict and `set_retain` is a no-op when the flag did
-  not change (the tab-switch sync re-asserts it on every switch), so re-asserting the same
-  retention neither re-decodes nor re-logs it.
-- The refusal wording is `Refusal::message(name)` â€” the size caps read
+  The refusal is reported once per verdict. `set_retain` is the user action (turning
+  retention on clears an old verdict); `sync_retain` is the passive re-assert the
+  tab-switch sync uses, which keeps `refused`/`error` and clears `pending_play`, so A→B→A
+  neither re-decodes nor re-logs the file and a stale trigger cannot fire later.
+- The refusal wording is `Refusal::message(name)` — the size caps read
   `"<name>" is too big; Streaming from disk`, a sound over the per-sound bound
-  `"<name>" is too long; Streaming from disk`, an empty decode `"<name>" has no audio`.
+  `"<name>" is too long; Streaming from disk`, the count cap
+  `"<name>" streams from disk: the 16 sound preload limit is reached`, and an unreadable
+  process commit `"<name>" streams from disk: the process memory usage could not be read`.
   `PlaybackEvent::Refused` carries `{ id, reason }`; the UI supplies the name.
 - A process commit ceiling is the last-resort valve; it scales with the budget
-  (`max(125 MB, budget + 96 MB)`), so the budget binds first. If the query fails,
-  the cache fails closed and refuses to grow.
-- Everything that is not resident streams: one bounded channel (8 Ã— 1024 frames,
-  ~130 KB) regardless of file length. No playback path decodes a whole file.
+  (`max(125 MB, budget + 96 MB)`) and is compared against the measured commit minus a
+  4 MiB headroom, so the budget binds first. If the query fails, the cache fails closed
+  and refuses to grow.
+- Everything that is not resident streams: one bounded channel (8 × 1024 frames,
+  ~65 KB) regardless of file length. No playback path decodes a whole file.
 - `show_ram_state` (default off) controls the chips, counts and toolbar pill; the
-  per-sound retention control lives in the context menu and Settings.
+  per-sound retention control lives in the sound's context menu (Settings has only the
+  global switch).
 - A panic writes `crash.log` next to the executable before aborting
   (`panic = "abort"` leaves no other trail).
 
 ### Data flow
 
 ```text
-Mouse/keyboard â”€â”€â–º App::update â”€â”€â–º Action / direct call â”€â”€â–º Playback / Engine / cfg
-Global hotkey  â”€â”€â–º hotkey thread â”€â”€â–º Playback::play â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
-Loop Play      â”€â”€â–º Engine::start_loop â”€â”€â–º LoopStream thread â”€â”€â–º channel â”€â”€â”
-                                                                          â–¼
-Playback::play â”€â”€â–º resident? â”€â”€â–º Engine::play â”€â”€â–º Mixer (buffer voice) â”€â”€â”
-                â””â–º stream  â”€â”€â–º stream thread â”€â”€â–º channel â”€â”€â–º Mixer (stream voice) â”€â”¤
-                                                                                  â–¼
+Mouse/keyboard ──► App::update ──► Action / direct call ──► Playback / Engine / cfg
+Global hotkey  ──► hotkey thread ──► Playback::play ─────────┘
+Loop Play      ──► Engine::start_loop ──► LoopStream thread ──► channel ──┐
+                                                                          ▼
+Playback::play ──► resident? ──► Engine::play ──► Mixer (buffer voice) ──┐
+                └► stream  ──► stream thread ──► channel ──► Mixer (stream voice) ─┤
+                                                                                  ▼
                                                                     master gain, then rings
-                                                              â”‚
-                                              WASAPI thread (per output) â”€â”€â–º speakers
+                                                              │
+                                              WASAPI thread (per output) ──► speakers
 ```
 
 The UI never blocks on decoding or audio. Calls that need work (decode, device start,
@@ -119,7 +124,7 @@ loop open) hand it to one of the threads above.
    already exists, the second process focuses the first window and exits.
 4. `storage::load(app_dir())` reads `config/settings.json` and
    `config/libraries.json`, applying recovery/normalization.
-5. The viewport is built: 960Ã—540 inner size, 860Ã—500 minimum, no OS decorations,
+5. The viewport is built: 960×540 inner size, 860×500 minimum, no OS decorations,
    resizable. Window size is deliberately **not** restored.
 6. `App::new` runs:
    - applies `animate_ui` and the Windows animation flag;
@@ -140,7 +145,7 @@ loop open) hand it to one of the threads above.
 - `Drop for Engine` closes the loop, shuts down WASAPI threads, stops the mixer thread.
 - `HotkeyService::shutdown` posts a shutdown command and joins the thread: the tray icon
   is removed and the hidden window is destroyed (its `WM_DESTROY` unhooks the keyboard
-  hook). Nothing is *unregistered* â€” bindings are an in-memory list the hook reads, so
+  hook). Nothing is *unregistered* — bindings are an in-memory list the hook reads, so
   there is no OS registration to release.
 - Saving is debounced during normal use; quitting forces one last write.
 
@@ -186,7 +191,6 @@ copied. `sounddeck.json` from older builds is imported once and renamed
 | `loop_path` | Loop file reference |
 | `loop_volume` | Linear `0..1` loop level, independent of outputs |
 | `loop_on_monitor` / `loop_on_cable` | Route the loop to each output independently |
-| `window_size` | Ignored on read (old field) |
 | `animate_ui` | UI motion preference |
 | `minimize_to_tray` | Minimize hides to the tray instead of the taskbar |
 | `show_gain_slider` | Show the master-gain slider in the board sidebar |
@@ -212,8 +216,9 @@ sound's `volume` and `gain_db` and fixes ids and empty names.
 }
 ```
 
-- Tabs are the array order. Sounds are nested; `library_id` is not stored.
-- `ram: null` means â€œinherit the global preload settingâ€.
+- Tabs are the array order. Sounds are nested; the persisted sound has no `library_id`
+  (the runtime `Sound` carries one, derived from the tab it is nested in).
+- `ram: null` means “inherit the global preload setting”.
 - `gain_db` is the per-sound trim (clamped `-12..=+12` on load through
   `audio::engine::clamp_gain_db`); a file from before the field is `0.0` through
   `#[serde(default)]`, and a value written under the old `-24` floor loads at `-12`.
@@ -227,7 +232,7 @@ sound's `volume` and `gain_db` and fixes ids and empty names.
   the target), the tmp is copied to a `<file>.staged` sidecar and *that* is renamed in:
   the live file is never opened for writing, so a failed save cannot truncate it.
 - UTF-8 **without BOM** on write; a leading BOM is tolerated on read.
-- Startup recovery order: main â†’ `.tmp` â†’ `.bak`; a bad file becomes `.corrupt`.
+- Startup recovery order: main → `.tmp` → `.bak`; a bad file becomes `.corrupt`.
 - Remaining `.tmp` files are swept after load.
 - Saves are debounced (~700 ms). Fingerprints (`last_settings_json`,
   `last_libraries_json`) prevent a slider move from rewriting the library file.
@@ -243,12 +248,12 @@ taken). A `sounddeck.json` that sits beside an existing board is left untouched.
 ### Export/import bundle (`storage/bundle.rs`)
 
 `Export configuration` writes settings + libraries into one JSON document
-(`{ "app": "sounddeck", "bundle": 1, "settings": â€¦, "libraries": â€¦ }`) via
+(`{ "app": "sounddeck", "bundle": 1, "settings": …, "libraries": … }`) via
 `io::write_text_atomic` (atomic, no rolling `.bak`: the target is a file the user picked).
 Import parses and validates it (`app` stamp, bundle version, then the same
-`normalize()` a load runs), and only `App::apply_import` touches the board â€” nothing is
+`normalize()` a load runs), and only `App::apply_import` touches the board — nothing is
 applied until the user confirms the dialog. The bundle's two members are the config
-files' own shapes, so an import restores the settings and the whole board â€” but not
+files' own shapes, so an import restores the settings and the whole board — but not
 `config/themes/`: a custom theme id that has no file on this PC falls back to Graphite
 with a warning. Audio files are never copied (FR-5.3.14).
 
@@ -261,7 +266,8 @@ with a warning. Audio files are never copied (FR-5.3.14).
 Everything internal is **48 kHz, stereo, interleaved `f32`**. `audio/decode.rs` decodes
 any supported file with Symphonia and converts it once; `audio/resample.rs` performs
 stateful linear interpolation with an absolute output-frame counter, so the result does
-not depend on decode block size. Sound effects are capped at 20 minutes.
+not depend on decode block size. The 20-minute limit belongs to the preload path only: a
+longer file streams normally and simply never becomes resident.
 
 ### Playback registry (`playback/mod.rs`)
 
@@ -274,16 +280,18 @@ not depend on decode block size. Sound effects are capped at 20 minutes.
 | `loading`, `pending_play` | Preload in flight / play when it finishes |
 | `error`, `missing` | Last decode/link error; existence checked at startup and on playback when not resident |
 | `lock` | Open read handle that denies delete/rename while the sound is on the board |
-| `refused` | Why the cache declined; cleared by Reload or toggling preload. A refusal the cache cannot pay for (`evictable()` false) evicts nothing and is reported once |
+| `refused` | Why the cache declined; survives a tab round trip and is cleared only by Reload, relinking or a fresh user toggle. A refusal the cache cannot pay for (`evictable()` false) evicts nothing and is reported once |
 | `duration` | Container duration for stream progress |
 | `probe_pending` | A probe worker is reading that duration right now (one per sound) |
 | `generation` | Invalidates stale loader results |
 | `retain` | Per-sound preload toggle |
 
 - **Resident:** trigger plays the cached `Arc` immediately.
-- **Not resident:** `policy::route` decides between a preload job (within the per-sound
-  bound, fits the budget) and a stream thread. There is no full-file decode on the
-  trigger path.
+- **Not resident:** `policy::route` is only a cheap pre-filter: preload is off, or the
+  container estimate is clearly over the per-sound bound. Everything else is decoded off
+  the trigger path and then admitted on its exact bytes; budget fit is decided by
+  `admit`/`evict_to_fit`, not by `route`. There is no full-file decode on the trigger
+  path.
 - **Stream:** a bounded channel feeds a streamed mixer voice; memory is constant.
 - **Duration probe:** a streamed sound with no known length gets one detached
   `sounddeck-probe` worker (`probe_pending` deduplicates, `generation` discards stale
@@ -298,7 +306,8 @@ not depend on decode block size. Sound effects are capped at 20 minutes.
 - Hotkeys call `Playback::play` from the hotkey thread; state is behind a `Mutex`.
 
 RAM is assigned only to sounds that have a hotkey and are in the active tab. Switching
-tabs calls `sync_active_library`, updates hotkey bindings, sets `retain`, and preloads.
+tabs calls `sync_active_library`, which rebinds hotkeys, re-asserts `retain` through
+`sync_retain` (verdicts survive) and preloads the eligible sounds.
 
 ### Mixer (`audio/engine.rs`)
 
@@ -307,7 +316,7 @@ Mixer
   voices: Vec<Voice>       sound effects (exclusive)
   loop_rx/loop_chunk       streamed loop track (exempt)
   monitor_gain/cable_gain  output levels (linear)
-  master_gain              dB â†’ linear
+  master_gain              dB → linear
 ```
 
 `Mixer::render(monitor, cable)`:
@@ -317,7 +326,7 @@ Mixer
 3. Mix the loop chunk, wrapping as needed, scaled by `loop_volume`; write it only to
    the outputs enabled by `loop_on_monitor` / `loop_on_cable`. The chunk is consumed
    even when both are off, so the stream keeps its position.
-4. Apply `master_gain` to both buffers and clamp to Â±1.0.
+4. Apply `master_gain` to both buffers and clamp to ±1.0.
 5. Remove finished voices; the ring push applies each output's volume.
 
 `Engine::play(id, samples, volume)` is **exclusive**: every current voice is told to
@@ -349,11 +358,14 @@ full one), `Some(0..=1)` once the probe has reported the duration.
   format, and a per-device render thread.
 - Pulls 48 kHz stereo from the ring, linearly resamples to the device rate, maps
   channels, and writes the WASAPI buffer. If the ring is empty it pads silence.
-- Reports `DeviceStarted`, `DeviceError`, `Stopped`, and warnings through a channel.
-- Two routes may not share an ID; `set_routes` keeps one and warns.
+- Reports `DeviceStarted`, `DeviceError`, `Stopped` (defensive — the normal exit is
+  `DeviceError` or a requested stop) and warnings through a channel.
+- An endpoint may belong to one slot only. The UI refuses the second choice (FR-5.5.2);
+  if a hand-edited config still holds two equal ids, `set_routes` keeps Monitor, closes
+  Cable and warns.
 - Device changes are applied by `App::apply_routes`, which calls `Engine::set_routes`
   with a real device from the current enumeration: `route_slot` resolves the stored
-  endpoint (id â†’ name) and, when it is gone, substitutes the Windows default (Cable:
+  endpoint (id → name) and, when it is gone, substitutes the Windows default (Cable:
   a `cable`/`virtual`-named device first, never the Monitor's) and reports it. The
   stored id and name are left alone so `Refresh devices` restores a re-plugged
   device; `retune_slot` refreshes a stale name in place (and saves).
@@ -375,7 +387,7 @@ full one), `Some(0..=1)` once the probe has reported the duration.
 ### Volume and gain
 
 - Stored sound/output/loop volumes are linear `0..1`.
-- UI positions are logarithmic over âˆ’60â€¦0 dBFS (`ui/volume.rs`), so the slider matches
+- UI positions are logarithmic over −60…0 dBFS (`ui/volume.rs`), so the slider matches
   perceived loudness. All callers use the same curve and percentage formatter.
 - Master gain is separate, `0..+12 dB`, applied to the whole mix; right-click resets.
 - The slim `volume::bar` supports click/drag and wheel; it consumes the scroll while
@@ -384,7 +396,7 @@ full one), `Some(0..=1)` once the probe has reported the duration.
   `theme::accent_slider`: solid accent fill, field-coloured rail, both opaque. A bare
   slider takes the translucent `selection.bg_fill` (reads teal) and its rail is the card
   colour, so it disappears on a card.
-- `audio::engine::clamp_gain_db` is the single range clamp (`-12..=+12`, NaN/inf â†’ `0`):
+- `audio::engine::clamp_gain_db` is the single range clamp (`-12..=+12`, NaN/inf → `0`):
   `effective_gain`, `Settings`/`LibrariesFile::normalize` and the gain dialog all use it.
   The dialog snaps to 0.5 dB steps and applies nothing before OK.
 
@@ -396,12 +408,14 @@ full one), `Some(0..=1)` once the probe has reported the duration.
   `Ctrl+Shift+S`, `F8`.
 - The service runs one background thread with a hidden message window and a low-level
   keyboard hook (`WH_KEYBOARD_LL`).
-- `set_bindings` updates the hook's binding list; no OS registration is involved, so a
-  hotkey never conflicts with another app. Within the app a chord has exactly one
+- `set_bindings` updates the hook's binding list; no OS registration is involved, so the
+  hook never competes with another app *for* the key — but because the keystroke is passed
+  through (FR-5.7.2), the focused app still reacts to it, and a blocklist exists precisely
+  so app shortcuts such as `Ctrl+C` are not bound. Within the app a chord has exactly one
   owner: `chord_owner` / `duplicate_sounds` hold the rule (stop-all beats sounds, the
-  first sound in tab order beats later ones), the capture dialog refuses a taken chord
-  before it is saved, and `App::sync_hotkeys` re-applies the rule on every rebind,
-  unbinding each loser exactly like a manual clear.
+  first sound in tab order beats later ones — recency never wins), the capture dialog
+  refuses a taken chord before it is saved, and `App::sync_hotkeys` re-applies the rule on
+  every rebind, unbinding each loser exactly like a manual clear.
 - The hook callback looks up the modifier+key and posts `PLAY_MSG` to the hidden
   window; the window plays the sound and sends `ServiceEvent::Pressed` for the UI flash.
 - The callback always calls `CallNextHookEx`, so the focused app receives the original
@@ -448,7 +462,7 @@ pass then). `App::ui(ui, frame)` is the paint pass; the `Ui` is the root, with n
 3. Handle close requests and OS minimize; while `hidden`, run `hidden_tick` and return.
 4. Global shortcuts, window-edge resize, `tick`. egui reads Tab for focus navigation
    *before* the UI pass, so a `Ctrl+Tab` switch parks the focus on `TAB_FOCUS_BLOCK` to
-   cancel the grant (cleared at the end of `ui`) â€” without it the chord dies until the
+   cancel the grant (cleared at the end of `ui`) — without it the chord dies until the
    window is clicked.
 
 `ui`:
@@ -486,11 +500,11 @@ above-normal so audio still meets its deadlines.
 - **Title bar:** logo, library tabs, window buttons; draggable except over tabs. The three
   window buttons are contiguous, full title-bar height, and flush with the right edge; a
   hover fills the whole cell (square, no inset), grey for minimize/maximize and red for
-  close â€” not a rounded card hover.
+  close — not a rounded card hover.
 - **Sidebar:** scrollable part is Load sounds, layout switch, Monitor/Cable devices +
   volumes + link, master gain (optional), **Stop all** button (when its hotkey is
   enabled; the key itself is set in Settings), loop card (when enabled); the footer below
-  it is **pinned** (credit â†’ peak meter â†’ Settings button) and never scrolls. Compact
+  it is **pinned** (credit → peak meter → Settings button) and never scrolls. Compact
   layout (<620 px sidebar height) hides labels, dB scale and credit. A long device name
   truncates to the panel width: `ComboBox::width` is a minimum, so the button label is
   elided before it is built, or every row below it is pushed past the right edge.
@@ -499,7 +513,7 @@ above-normal so audio still meets its deadlines.
   `board_content_width(ui)` (available width less the floating scroll-bar gutter), which
   is what keeps the pill and the last column on one right edge.
 - **Cards/rows:** name, hotkey pill, RAM chip, missing state, volume bar, progress
-  line (only once the total duration is known), context menu (play, stop, **set gainâ€¦**,
+  line (only once the total duration is known), context menu (play, stop, **set gain…**,
   locate, reveal, move, rename, remove).
 - **Actions:** cards/rows and the library bar push `Action` values; `handle_actions`
   drains one buffer per frame. Singleton chrome (sidebar, title bar, status bar,
@@ -507,7 +521,7 @@ above-normal so audio still meets its deadlines.
   nothing.
 - **Selection/search/drag:** search filters name/path; drag reorders or moves between
   libraries (the drop target is resolved by sound id, so a list that shifted mid-drag
-  cannot move the wrong sound); a library **tab** is a drop target too â€” it tints while a
+  cannot move the wrong sound); a library **tab** is a drop target too — it tints while a
   drag is over it, the drop moves the sound with the context menu's semantics, and the
   active tab is unchanged; Delete/undo uses a one-slot `UndoDelete`.
 - **Multi-select:** `Selection { ids, anchor }`. A plain click plays and collapses to one;
@@ -527,11 +541,14 @@ above-normal so audio still meets its deadlines.
 - Tabs: Playback (Looping, Memory, Hotkeys), Appearance (Theme,
   Animation), Window (System tray, Sidebar, Tab navigation), General (Configuration,
   Reset, About, Support).
+- Memory's RAM switch edits `preload_hotkey_sounds` and applies it to every eligible sound
+  in the active library. It is never disabled and shows partly-on when the per-sound chips
+  disagree; with no eligible sound it edits the stored default alone.
 - Two columns: `settings_columns` puts the tab's editable main column beside a
   read-only info column (`settings_playback_info` / `settings_general_info`) when
   `settings_two_columns(content_width)` holds; otherwise it stacks the info panels under
   the main column, so no status is lost on a narrow window.
-- Layout metrics live in the `SETTINGS_*` consts (SPEC FR-5.9.8 / Â§7.2). The
+- Layout metrics live in the `SETTINGS_*` consts (SPEC FR-5.9.8 / §7.2). The
   two-column breakpoint is derived from the row-stack breakpoint
   (`SETTINGS_TWO_COLUMN_MIN_W = SETTINGS_ROW_STACK_W + SETTINGS_INFO_COL_W +
   SETTINGS_COLUMN_GAP`), so the main column can never be too narrow for its own rows.
@@ -542,11 +559,11 @@ above-normal so audio still meets its deadlines.
   `settings_hotkey_row` are the only row builders; a detail line under a row starts at
   the same label origin (`settings_detail` / `settings_detail_colored`). Rows stack below
   `SETTINGS_ROW_STACK_W`; the stacked control block is right-aligned the same way.
-- `settings_hotkey_row` is the one hotkey row (stop-all now, the mic mute key later): key
+- `settings_hotkey_row` is the one hotkey row (stop-all today): key
   pill + Set/Change + Clear, and it returns a `HotkeyRowAction` so the caller opens the
   shared capture modal (`CaptureTarget::StopAll`) or clears the binding. The pill and the
   buttons use explicit ids (`ghost_button_at`) so two rows cannot share interaction state.
-- Reset: the only reset is General â†’ Reset â†’ **Reset all settings**, behind the existing
+- Reset: the only reset is General → Reset → **Reset all settings**, behind the existing
   confirmation (`Settings::reset_all`). There is no per-page reset and no
   `SettingsGroup`.
 - Devices, output volumes, link and master gain live in the sidebar, not Settings.
@@ -570,8 +587,8 @@ above-normal so audio still meets its deadlines.
 Capture hotkey, rename, set gain, delete library, import confirmation, reset-all
 confirmation and activity log use `egui::Modal` with a **transparent** backdrop, so the
 board stays visible without a dim layer and input cannot leak through. They share
-`modal_header` + `close_button` (red hover), are anchored on `App::content_rect` â€” the
-rect the body (board or Settings content) was painted into â€” so a dialog opened from
+`modal_header` + `close_button` (red hover), are anchored on `App::content_rect` — the
+rect the body (board or Settings content) was painted into — so a dialog opened from
 Settings centres on the settings content instead of the window, and take keyboard input
 directly where needed (hotkey capture, the gain field).
 The delete-library dialog states the sound count and offers move-to-a-library,
@@ -583,35 +600,39 @@ top-level layer, so it can never draw over modals or popups.
 
 ### Theme system (`ui/theme.rs`, `theme_file.rs`, `theme_defaults.rs`)
 
-- `config/themes/<id>.json`: one pretty-printed object â€” `name`, an optional `light`
+- `config/themes/<id>.json`: one pretty-printed object — `name`, an optional `light`
   flag, then one key per colour token (`"#RRGGBB"`, `#` optional).
 - Tokens: bg, panel, panel_deep, card, card_hover, field, border, border_soft, text,
   muted, faint, accent, purple, amber, red (optional `accent_soft`).
-- Missing/invalid token â†’ Graphite's value. **The file stem is the id** (that is what
+- Missing/invalid token → Graphite's value. **The file stem is the id** (that is what
   `settings.json` stores and every lookup matches); `name` is the display name (missing or
-  empty â†’ the id) and it is the whole dropdown label â€” `theme::available()` adds no file
+  empty → the id) and it is the whole dropdown label — `theme::available()` adds no file
   name or id suffix. `accent_soft`
   is derived when absent. A file that is not valid JSON is skipped with a warning; the
   other themes still load.
 - Seeding writes the five embedded palettes as JSON only while the folder holds **no**
   theme file in either format, and never overwrites an existing file.
 - Migration: a 0.5.0 `<id>.md` is parsed by `theme_file::parse_markdown` (the only
-  reader of that format), written out as `<id>.json` and renamed `<id>.md.migrated` â€”
+  reader of that format), written out as `<id>.json` and renamed `<id>.md.migrated` —
   never deleted. When both formats exist the JSON wins and is not touched. One warning
   line per conversion.
 - Reload is manual; `reload_from(dir)` is the test seam behind `reload()`. A reload
   re-resolves the active id (an edited colour repaints without reselecting) and an
   unknown id falls back to Graphite with a warning naming the id and the available ones;
   the UI then corrects the stored id to `graphite`.
-- The runtime registry is a global `RwLock` palette; `apply_style` maps it to egui and
+- The runtime registry is `RwLock<Current { id, palette }>` read through a
+  generation-tagged thread-local snapshot; `apply_style` maps it to egui and
   sets `interaction.selectable_labels = false`, so static chrome never paints a
   selection while every `TextEdit` keeps normal selection and editing (SPEC UI-9).
+- A vanished id falls back to the **built-in** `theme_defaults::graphite()`, not to a
+  `Graphite.json` in the folder (that file may be what vanished).
 - Radii: `SM=5`, `MD=8`, `LG=12`, `XL=14`; use these instead of literals.
 - Fonts: Satoshi regular/medium; `theme::ui_font` / `medium`; `truncate` for ellipsis.
 
 ### Motion (`ui/anim.rs`)
 
-- 60â€“90 ms ease-out tweens for hover, press, fades and the layout pill; no bounce.
+- 60–90 ms ease-out tweens for hover, press, fades and the layout pill (the pill's smear
+  is 160 ms); no bounce.
 - `hover_fill` is the one hover surface for a card (resting `card()` lifted toward
   `text()` by `HOVER_LIFT`): the loop card and the stop-all card both paint through it,
   so a hover cannot read differently on the two (SPEC UI-8).
@@ -626,13 +647,14 @@ top-level layer, so it can never draw over modals or popups.
 
 ### Add sounds
 
-`Load sounds`/drag-drop â†’ `add_files` expands folders, filters supported extensions,
+`Load sounds`/drag-drop → `add_files` expands folders, filters supported extensions,
 skips duplicates, assigns IDs, registers with `Playback`, updates the library, saves.
 
 ### Play a sound
 
-Card click/Space/hotkey â†’ `Playback::play`. Cached RAM samples go straight to
-`Engine::play`; otherwise the loader decodes, then plays. `Engine::play` fades out all
+Card click/Space/hotkey → `Playback::play`. Cached RAM samples go straight to
+`Engine::play`; anything else streams from disk (retention only queues a decode for a
+later trigger). `Engine::play` fades out all
 current voices (exclusive) and starts the new one. If the file is missing, the trigger
 logs an error and the sound is relinked from its context menu (`Locate`).
 
@@ -658,32 +680,32 @@ the path (and its search key) and reloads. The folder is never scanned automatic
 
 Sound volume bars and the loop card use `ui/volume.rs`. Output sliders use the same
 curve. `set_slot_volume` applies the link rule. Master gain is dB-only and global;
-the sidebar row can be hidden in Settings â†’ Window.
+the sidebar row can be hidden in Settings → Window.
 All values are persisted immediately (debounced).
 
 A sound also carries a `gain_db` trim (`-12..=+12`, default `0`), set from the context
-menu's **Set gainâ€¦** dialog (slider + numeric field, 0.5 dB steps, nothing applied before
+menu's **Set gain…** dialog (slider + numeric field, 0.5 dB steps, nothing applied before
 OK). `audio::engine::effective_gain(volume, gain_db)` is the only place the two are
 multiplied and `engine::clamp_gain_db` the only range clamp; `Playback::play` /
 `set_volume` / `set_gain` hand the engine that one linear gain, so a live trim change and a
-live slider move share one path. A boosted sound may exceed unity inside the mixer â€” the
+live slider move share one path. A boosted sound may exceed unity inside the mixer — the
 master stage clamps the mix.
 
 ### Loop
 
-Enable in Settings â†’ Playback â†’ Looping and choose the file there; the same section
+Enable in Settings → Playback → Looping and choose the file there; the same section
 routes the loop to Monitor and/or Cable. Play/Stop and volume live on the board loop
 card. It survives tab switches, `Stop all`, and tray minimize, and stops on quit or when
 disabled.
 
 ### Settings and version
 
-Settings â†’ General reads the version from `Cargo.toml` at compile time. Config folder
+Settings → General reads the version from `Cargo.toml` at compile time. Config folder
 uses `explorer`. Developer values are constants until replaced.
 
 ### Backup, restore and reset
 
-`General â†’ Export configuration` writes `storage::bundle::to_json(cfg,
+`General → Export configuration` writes `storage::bundle::to_json(cfg,
 storage_libraries())` to the chosen file with `io::write_text_atomic`.
 
 Import reads and validates the file, then the confirmation dialog calls
@@ -702,7 +724,7 @@ by it.
 
 - **UI thread owns App state.** Playback/engine state is behind mutexes because the
   hotkey/mixer threads touch it.
-- **Lock order:** UI â†’ `Playback.state` â†’ `Engine.mixer`; avoid the reverse. The
+- **Lock order:** UI → `Playback.state` → `Engine.mixer`; avoid the reverse. The
   encoder/decoder never calls back into the UI.
 - **Channels:** loader jobs, playback events, audio events, loop chunks, hotkey/tray
   events, and the shell-failure log channel (`App::explorer_tx`, filled by
@@ -760,7 +782,7 @@ cargo build --release
 - `--diag` enumerates devices, opens Monitor/Cable, decodes a file, plays it, and prints
   WASAPI events to stdout (a release build has no console, so redirect stdout to see
   them).
-- `../scripts/measure.ps1` runs the SPEC Â§8.1/8.2 pass from the `--stats` log (idle,
+- `../scripts/measure.ps1` runs the SPEC §8.1/8.2 pass from the `--stats` log (idle,
   hidden, mixer wakeups, working set). It refuses to start while any SoundDeck process
   is alive, and the hidden phase needs `minimize_to_tray` enabled.
 - UI layout and interaction are checked manually via screenshots (the development
@@ -806,7 +828,7 @@ cargo build --release
 **Add a Settings row**
 
 Use `settings_row` (via `settings_value`, `settings_toggle`, `settings_status_row` or
-`settings_hotkey_row`) â€” never a hand-rolled `horizontal`. `control_width` reserves the
+`settings_hotkey_row`) — never a hand-rolled `horizontal`. `control_width` reserves the
 control column; a detail line goes through `settings_detail`. The geometry lives in the
 `SETTINGS_*` consts, so a row that fits one page fits every page.
 
@@ -824,7 +846,7 @@ another curve.
 **Change audio routing or mixing**
 
 `Engine` owns devices/routes; `Mixer` owns voices/loop/gains; `Ring` is the only
-producerâ†’device boundary. Keep blocking work off the mixer thread.
+producer→device boundary. Keep blocking work off the mixer thread.
 
 ---
 
@@ -842,7 +864,7 @@ producerâ†’device boundary. Keep blocking work off the mixer thread.
 | `src/stats.rs` | `--stats` counters and the periodic log line |
 | `src/icon.rs` | PNG decode/resize for window and tray icons |
 | `src/audio/reader.rs` | One Symphonia reader: open, decode block, resample, rewind |
-| `src/audio/decode.rs` | Collect the reader into RAM (preload only), early length cap |
+| `src/audio/decode.rs` | `--diag`/test decode path: collect the reader into RAM, 20-minute cap |
 | `src/audio/resample.rs` | Stateful resampler (chunk-invariant) |
 | `src/audio/stream.rs` | Loop and one-shot decoder threads, bounded chunk channel |
 | `src/audio/engine.rs` | Mixer, buffer and stream voices, loop, rings, gains, routes |
@@ -860,7 +882,7 @@ producerâ†’device boundary. Keep blocking work off the mixer thread.
 | `build.rs` | Windows icon/version resource |
 | `assets/` | Icon and Satoshi font files |
 | `../scripts/package.ps1` | Release packaging: tests, release build, zip, checksum |
-| `../scripts/measure.ps1` | SPEC Â§8.1/8.2 measurement pass from the `--stats` log |
+| `../scripts/measure.ps1` | SPEC §8.1/8.2 measurement pass from the `--stats` log |
 
 ---
 
@@ -878,7 +900,7 @@ producerâ†’device boundary. Keep blocking work off the mixer thread.
 | **RAM preload** | Decoded samples kept in memory for instant trigger |
 | **dBFS** | Decibels relative to full scale; 0 is the ceiling |
 | **Linear gain** | Raw amplitude multiplier stored in config (`0..1`) |
-| **Log position** | Slider position over âˆ’60â€¦0 dBFS used for display |
+| **Log position** | Slider position over −60…0 dBFS used for display |
 | **Portable path** | Path relative to the executable folder |
 | **BOM** | Optional UTF-8 byte-order mark; tolerated on read only |
 | **Gapless** | Decoding metadata that removes MP3/AAC encoder padding |

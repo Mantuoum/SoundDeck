@@ -34,13 +34,19 @@ step per notch (proportional tail), numpad keys bindable + capture disambiguatio
 ids case-insensitive (same_id), last_used stamped on admission, failed/missing decode is
 a verdict (no per-tab-switch retries), set_retain(false) invalidates an in-flight decode,
 loader bail-outs clear loading (abandon_job), decode buffers shrink_to_fit, aiff enabled
-/ opus+wma dropped, crash.log %TEMP% fallback, device_note deleted` · `Details live in git
+/ opus+wma dropped, crash.log %TEMP% fallback, device_note deleted` · `2026-12-04 —
+contradiction pass: one output endpoint per device (FR-5.5.2 now refuses, keeps the old
+slot), 20 min = preload only, Esc ladder has five rungs, Space plays the focused sound,
+RAM switch edits the default and is never disabled, verdicts survive a tab round trip
+(sync_retain), stream buffer is 65 KB, hotkey conflicts follow tab order (never "newest
+wins"), second launch posts through the hotkey service, legacy read errors are reported,
+block drops on themselves are no-ops, save deadline capped` · `Details live in git
 history.`
 
 ## 1. Repository layout
 
 ```
-SoundBoard/
+SoundDeck/
 ├── SPEC.md, plan.md, AGENTS.md, README.md,     ← docs (root)
 ├── context.md                                  ← session handoff (gitignored, rewritten per round)
 ├── plan-0.2.0.md … plan-0.5.0.md               ← plan archives (gitignored)
@@ -48,11 +54,14 @@ SoundBoard/
 ├── scripts/package.ps1                         ← release packaging
 ├── scripts/measure.ps1                         ← NFR-8.1/8.2 measurement pass
 ├── scripts/make-test-material.ps1              ← QA audio/theme/fixture generator
+├── .git/info/exclude                           ← also holds graphify-out/
+├── graphify-out/                               ← knowledge graph (gitignored, `graphify update .`)
 └── sounddeck/
-    ├── Cargo.toml, build.rs   assets/   ARCHITECTURE.md  ← deps, icon/fonts, dev guide
+    ├── Cargo.toml, build.rs   assets/   ARCHITECTURE.md   ← deps, icon/fonts, dev guide
+    ├── README.md                                 ← the manual that ships in the zip
     └── src/
         ├── main.rs       boot: single instance, window, --diag/--stats
-        ├── app.rs        all UI state + actions (~8.7k lines)
+        ├── app.rs        all UI state + actions (~9.7k lines)
         ├── model.rs      paths, extensions, formatting
         ├── hotkeys.rs    keyboard hook, hidden window, tray
         ├── stats.rs      --stats counters
@@ -120,9 +129,10 @@ Files convert once at decode; devices convert once at output. SFX go to *both* o
 2. `timeBeginPeriod(1)` (steady 1 ms timers for the mixer); process priority lowered —
    mixer/render threads raise themselves to above-normal.
 3. `--stats` → counter thread to `%TEMP%\sounddeck-stats.log`; `--diag <file>` → audio
-   smoke test and exit; `--settings` → open on Settings.
-4. **Single instance**: named mutex derived from the exe path; second launch focuses
-   the first window and exits. One instance per exe path (two copies fight over hotkeys).
+   smoke test and exit; `--settings` → open a first launch on Settings.
+4. **Single instance**: named mutex derived from the exe path; a second launch posts a
+   show request to the running instance's hidden window and exits. One instance per exe
+   path (two copies fight over hotkeys).
 5. `storage::load(app_dir())` (see §2.4) → undecorated 960×540 window (min 860×500,
    size deliberately not persisted) → `App::new` → `eframe::run_native`.
 
@@ -143,7 +153,7 @@ names, volumes, master gain dB, link flag, loop settings, toggles, stop-all hotk
 `gain_db`, `ram`). `ram: null` inherits the global preload switch. Paths inside the app folder are
 stored **relative** (portable); outside, absolute. Audio files are referenced, never
 copied (SPEC FR-5.3.14: the app never creates/renames/deletes audio files). A silenced
-slot stores the label `None (silent)` as its device **name** with an empty id, so a
+slot stores the label `None (silent)` as its device **name** with a `null` id, so a
 restart cannot re-resolve it to a device.
 
 - **Atomic write** (`io.rs`): write `.tmp` → rotate current → `.bak` (only when the
@@ -158,6 +168,9 @@ restart cannot re-resolve it to a device.
   *neither* new file exists (an existing board is never rotated away); libraries
   written first, settings last; legacy renamed `sounddeck.v1.json.bak` (`.bak.2`,
   `.3`, … if taken — backups and `.corrupt` snapshots never clobber an earlier one).
+  A legacy file that exists but cannot be read is reported and left in place (a later
+  launch can still import it); a file that parses but is invalid is preserved as
+  `.corrupt` and the app starts fresh.
 - **Save lifecycle**: every mutation calls `mark_dirty()`; `tick` debounces saves
   (700 ms); `persist()` diffs **JSON fingerprints** and writes only changed files;
   quit forces a final write. `serialize_settings`/`serialize_libraries` are the only
@@ -193,23 +206,26 @@ linear gain.
 3. Already decoding? → `pending_play = true`.
 4. `retain` on? → queue decode job to the single loader thread; play when it lands.
 5. Else **stream from disk** via `stream::spawn_once` (bounded 8×1024-frame channel,
-   ~130 KB in flight regardless of file length; blocking `send` gives back-pressure).
+   ~65 KB in flight regardless of file length; blocking `send` gives back-pressure).
 
 **Loader thread** (serialized jobs): snapshot (abort if `generation` changed) →
 `policy::route()` → Stream (mark `refused` with reason) or Preload (decode unlocked →
 `evict_to_fit` LRU, never evicting a playing sound → admit or refuse via `Refusal`).
 **Skip-and-continue**: a refusal the cache cannot pay for (`Refusal::evictable()` is
 false — per-sound bytes, the process ceiling, a bad decode) evicts **nothing**, that
-sound streams, and the batch carries on; the line is reported once per verdict, and
-`set_retain` is a no-op when the flag did not change (the tab-switch sync re-asserts it
-every switch), so re-asserting the same retention cannot re-decode or re-log it. Events
-`Loaded/Failed/Refused/Warning` are polled by the UI; `Refused`
+sound streams, and the batch carries on; the line is reported once per verdict.
+`set_retain` is the user action (turning retention on clears an old verdict);
+`sync_retain` is the passive re-assert the tab-switch sync uses — it keeps `refused` and
+`error`, so A→B→A cannot re-decode an unfittable file or re-log the same line, and it
+clears `pending_play` when a decode is dropped so a stale trigger cannot fire later.
+Events `Loaded/Failed/Refused/Warning` are polled by the UI; `Refused`
 carries `{ id, reason }` and the UI supplies the name.
 
 **Policy caps** (`policy.rs`): one sound may use the whole RAM budget but never more than
 128 MiB; ≤ 16 sounds resident; the budget is `ram_budget_mb` (default 32 MiB, 16–512),
-and the process commit ceiling scales with it (`max(125 MiB, budget + 96 MiB)`, fail
-**closed** if the query fails). `policy::Caps` holds every cap, derived once by
+and the process commit ceiling scales with it (`max(125 MiB, budget + 96 MiB)`, evaluated
+against the measured commit **minus a 4 MiB headroom**, fail **closed** if the query
+fails). `policy::Caps` holds every cap, derived once by
 `Caps::from_budget_mb`; the loader, the eviction plan and the UI readout read that one
 value. Admission decisions and
 their explanations come from one `policy::Refusal` type — extend it, never re-derive
@@ -228,8 +244,10 @@ sharing denied — Windows refuses rename/delete while it is on the board (FR-5.
 
 - **Decode** (`reader.rs`): Symphonia probes the container (extension hint), decodes
   packets; up to 64 consecutive bad packets tolerated; mid-file rate/channel changes
-  rebuild the resampler. `decode.rs::decode_file` = "collect the reader", preload only,
-  rejects > 20 min and empty files.
+  rebuild the resampler. `decode.rs::decode_file` is the `--diag`/test path only; the
+  preload loader uses `decode_file_bounded` (byte cap, no duration cap), and the 20-minute
+  rule lives in `decode_file`. A file longer than 20 minutes is therefore streamable but
+  can never be resident.
 - **Resample** (`resample.rs`): `StereoResampler` linear interpolation; mono duplicated
   to L=R; absolute input-frame counting makes output **chunk-invariant** (tested).
   Any file → 48 kHz stereo here; 48 kHz → device rate happens in the WASAPI thread.
@@ -244,13 +262,16 @@ sharing denied — Windows refuses rename/delete while it is on the board (FR-5.
   push into each `Ring` with per-output volume, and only into a ring that reports a
   consumer (`has_consumers()`), so a closed slot is never fed.
 - **Exclusive playback** (FR-5.4.1, **settled decision**): `Engine::play` fades out
-  every current voice before pushing the new one. Sounds never overlap. The loop track
-  lives outside the voice list and is untouched by play/stop-all.
+  every current voice before pushing the new one. Voices overlap only for the 5 ms
+  fade-out. The loop track lives outside the voice list and is untouched by
+  play/stop-all.
 - **Ring**: 0.15 s (14,400 samples) per output, mixer→device thread; drop-oldest on
-  overflow, silence-padding on underrun; records consumer-side peaks for the meter.
+  overflow; records consumer-side peaks for the meter. The ring never pads — underrun
+  silence is the device thread's job.
 - **WASAPI** (`wasapi.rs`): shared mode, event-driven per-device render threads; pulls
-  ring → resample → channel map → hardware buffer. Two routes may not share a device
-  id (one wins + warning, FR-5.5.2). Device failures are reported, the slot is
+  ring → resample → channel map → hardware buffer. The UI refuses a device the other slot
+  already uses (FR-5.5.2); if a hand-edited config still holds two equal ids, `set_routes`
+  keeps Monitor and closes Cable with a warning. Device failures are reported, the slot is
   restartable without an app restart (FR-5.5.7). `App::apply_routes` only ever passes a
   device from the live enumeration: `route_slot` resolves the stored endpoint and, when
   it is gone, substitutes the Windows default (Cable: a `cable`/`virtual` name first,
@@ -282,14 +303,21 @@ path folds the physical Win key into the chord (`chord_from_egui`) and, when the
 swallowed the chord and egui saw no event, derives it from the physical keyboard
 (`held_chord`, same `KEYS`/`Mods::from_keys` tables the hook matches with); pass-through
 means Windows also acts on the chord (README warns). Duplicate chords are **refused** at
-capture; conflicts introduced elsewhere are unbound deterministically (new binding wins;
-`chord_owner` / `duplicate_sounds` in `hotkeys.rs` own the rules, FR-5.7.5). `BLOCKED_CHORDS`
+capture; conflicts introduced elsewhere are unbound deterministically — the stop-all
+chord outranks every sound and the first sound in tab order outranks later ones (never
+"newest wins": recency plays no part; `chord_owner` / `duplicate_sounds` in `hotkeys.rs`
+own the rules, FR-5.7.5). `BLOCKED_CHORDS`
 + `blocked_reason` own the never-bindable set, and `parse_bindable` is the config-facing
 parser — so a hand-edited blocked chord is unbound at load (sound or stop-all) with a
-warning, the sound kept (FR-5.7.11). Only the active library's hotkeys are bound;
-switching tabs rebinds. The hook is best-effort against elevated windows/AV (FR-5.7.8 — documented,
-not hidden). Tray: double-click show/hide, right-click menu (Show/Hide, Stop all,
-Quit), tooltip updated every 3 s.
+warning, the sound kept (FR-5.7.11). The blocklist is the exact set SPEC lists: `Esc`,
+`Ctrl+Tab` and `Ctrl+Shift+Tab` are deliberately not in it, and a duplicate that arrives
+only in the config is reported. Only the active library's hotkeys are bound;
+switching tabs rebinds. Injected keystrokes (`SendInput`, macros, Stream Deck) are
+honoured like real ones — SPEC FR-5.7.12 says so. The hook is best-effort against
+elevated windows/AV (FR-5.7.8 — documented, not hidden). Tray: double-click show/hide,
+right-click menu (Show/Hide, Stop all, Quit), tooltip updated every 3 s. The second
+launch's `SHOW_MSG` runs the same show path as a tray double-click, so it clears the
+hidden state and re-adds the taskbar tab.
 
 ### 2.8 UI (`app.rs` + `ui/`)
 
@@ -315,7 +343,8 @@ modals. When hidden (tray): `hidden_tick` only, zero painting — the window is
 known trap).
 
 Frame pacing: 33 ms moving, 100 ms settings+audio, 1 s idle (the idle-CPU guarantee,
-NFR-8.1.x).
+NFR-8.1.x). While `dirty`, the interval is also capped at the remaining
+`SAVE_DEBOUNCE` (700 ms), so the idle cadence can never stretch FR-5.1.4 to a second.
 
 **Board**: sidebar (scrollable: Load sounds + layout switch → Monitor/Cable device +
 volume sliders + link → optional master gain 0..+12 dB right-click-reset → **Stop all**
@@ -358,12 +387,14 @@ that tab, and the drop is a move with the context menu's semantics, without swit
 active library.
 
 **Settings** (immediate save, no Apply): four tabs — Playback (Looping: enable + file +
-Monitor/Cable routing; Memory: RAM preload + Show RAM state;
+Monitor/Cable routing; Memory: the RAM switch (stored default + bulk apply to the active
+library, partly-on when the chips disagree, never disabled) + Show RAM state + RAM budget;
 Hotkeys: stop-all switch + key row), Appearance (Theme + Reload, Animation), Window
 (System tray, Sidebar gain, `Ctrl+Tab` cycling — `cycle_tabs_ctrl_tab`, default off),
 General (Configuration: folder/export/import; Reset: **Reset all settings**, confirmed;
-About; Support). On a wide window each tab is a main column plus a read-only info/status
-column; below the breakpoint the info panels stack under it. Every row is
+About; Support). On a wide window **Playback and General** are a main column plus a
+read-only info/status column; Appearance and Window are single-column, and below the
+breakpoint the info panels stack under the main column. Every row is
 `settings_row`: one label origin, one control right edge, one 28 px height, detail lines
 at the label origin — geometry lives in the `SETTINGS_*` consts. Explanations are row
 tooltips, not paragraphs.
@@ -377,9 +408,11 @@ embedded palettes seed the folder only while it holds no theme file in either fo
 0.5.0 `<id>.md` is converted once to `<id>.json` and renamed `<id>.md.migrated`
 (`parse_markdown` is that format's only reader; JSON wins when both exist). `reload_from(dir)`
 is the test seam; reload re-resolves the active id (an edited colour repaints without
-reselecting) and a vanished id falls back to Graphite with a warning naming the id and the
-available ones, then the stored id is corrected to `graphite`. Runtime `RwLock<Palette>` →
-egui style. Radii constants `SM/MD/LG/XL`. Fonts: bundled Satoshi via
+reselecting) and a vanished id falls back to the built-in Graphite palette (not a
+`Graphite.json` in the folder) with a warning naming the id and the available ones, then
+the stored id is corrected to `graphite`. Runtime state is `RwLock<Current { id, palette }>`
+read through a generation-tagged thread-local snapshot (not a bare `RwLock<Palette>`).
+Radii constants `SM/MD/LG/XL`. Fonts: bundled Satoshi via
 `theme::ui_font`/`medium` (the sidebar credit uses `medium` at 12.5 px);
 `theme::truncate` for ellipsis. `apply_style` also turns off
 `interaction.selectable_labels`: chrome text the user did not type is never selectable,
@@ -387,13 +420,15 @@ while `TextEdit` (search, rename, gain) keeps its own selection (SPEC UI-9).
 
 **Volume** (`ui/volume.rs`): stored linear 0..1, slider position logarithmic over
 −60…0 dBFS (one curve everywhere, UI-4 — never add a second). The bar has no icon and
-consumes the wheel on every frame the pointer is over it, so the page never scrolls while
-a value is being dragged or wheeled. The `egui::Slider` rows (output volumes, master gain,
+consumes the wheel whenever the pointer is over it and it is not dragging, so the page
+does not scroll while a value is wheeled. During a drag the bar is already tracking the
+pointer, and the wheel falls through to the page — the one exception to UI-4.
+The `egui::Slider` rows (output volumes, master gain,
 per-sound trim, RAM budget) go through `theme::accent_slider`, which paints the fill in the
 solid accent and the rail in the field colour (opaque; see §4). **Animation**
-(`ui/anim.rs`): 60-90 ms tweens, gated on the user setting AND the OS animation flag;
-`anim::hover_fill` is the one card-hover surface - the loop and stop-all cards both paint
-through it (SPEC UI-8).
+(`ui/anim.rs`): 60-90 ms tweens, gated on the user setting AND the OS animation flag (the
+layout-pill smear is the one longer tween at 160 ms); `anim::hover_fill` is the one
+card-hover surface - the loop and stop-all cards both paint through it (SPEC UI-8).
 
 ---
 
@@ -429,9 +464,10 @@ audio/* ─► nothing above it              ui/* ─► egui + theme only, neve
   No silent `let _ =` on user-visible work. Poison: one graceful helper idiom, not
   per-call-site inventions.
 - **Concurrency**: lock order UI → `Playback.state` → `Engine.mixer`; never call the
-  engine under the state lock; never block the UI thread (decode/join/probe/dialogs go
-  to workers); no disk I/O on the mixer thread; `generation` invalidates stale worker
-  results.
+  engine under the state lock; no disk I/O on the mixer thread; `generation` invalidates
+  stale worker results. Decodes, Explorer calls and shell work go to workers. The known
+  synchronous gaps (device enumeration, OS file dialogs, a loop stop's join, the
+  stream-open probe) are listed in SPEC NFR-8.3.1 — do not add another one silently.
 - **Naming/ids**: `Slot::index()` iteration (no bare `0..2`); egui ids
   `ui.id().with((tag, id))` (no `enum as i32`); function names state side effects.
 - **UI**: cards/rows collect `Action`s (painting doesn't mutate; singleton chrome
@@ -458,8 +494,8 @@ audio/* ─► nothing above it              ui/* ─► egui + theme only, neve
 - **Gates before "done"**: `cargo fmt --check`, `cargo clippy --all-targets -- -D
   warnings`, `cargo test`; tests named `thing_should_behave_when_condition`; pure logic
   stays covered. Visual checks via PrintWindow — never steal focus, never leave test
-  instances running, never touch `sounddeck/review/`.
-- **Windows traps**: `app.rs` mixes CRLF/LF (the edit tool handles it); egui 0.31
+  instances running, never touch `review/` (the packaged build lives at the repo root).
+- **Windows traps**: `app.rs` mixes CRLF/LF (the edit tool handles it); egui **0.37**
   `Margin` is `i8`; PowerShell `Set-Content -Encoding utf8` writes a BOM — use
   `[System.IO.File]::WriteAllText($p,$t,(New-Object System.Text.UTF8Encoding($false)))`;
   quote paths with spaces.
@@ -514,21 +550,22 @@ Behaviour lives in SPEC.md. The ones agents most often get wrong:
 | **Pass-through hotkeys**: the keystroke also reaches the focused app. Intentional. | SPEC FR-5.7.2 |
 | Win chords are bindable; because of pass-through, Windows also acts on them (README warns) | SPEC FR-5.7.2/5.7.4/5.7.10 |
 | **Exclusive playback**: a trigger fades out all current voices. Intentional. | SPEC FR-5.4.1 |
-| SFX go to both outputs equally (per-sound routing = future item) | SPEC FR-5.5.5 |
+| SFX go to both outputs equally (per-sound routing is a non-goal, SPEC §10) | SPEC FR-5.5.5 |
+| One endpoint cannot serve both slots: the UI refuses the second choice and keeps the slot's device (a hand-edited duplicate closes Cable) | SPEC FR-5.5.2 |
 | Volumes stored linear, shown log (−60…0 dBFS); one curve | SPEC UI-4 |
 | Portable: no installer/registry/AppData/network; JSON config + JSON themes; audio files never copied | SPEC ENV-2/4, FR-5.3.14 |
 | Single instance per exe path; window size not persisted | SPEC ENV-5, FR-5.8.1 |
 | RAM state hidden by default (diagnostics) | SPEC FR-5.9.9 |
 | Hidden = minimize + taskbar-DeleteTab, never `Visible(false)` (burns a core) | ARCHITECTURE §6 |
 | Stream buffer 8 chunks unless measured underruns | SPEC FR-5.3.13 |
-| Duplicate hotkeys refused; conflicts unbind (new binding wins) | SPEC FR-5.7.5 |
+| Duplicate hotkeys refused; conflicts unbind by rank — stop-all first, then the first sound in tab order; recency never wins | SPEC FR-5.7.5 |
 | Delete-library dialog: move to chosen library / remove sounds / cancel; no undo | SPEC FR-5.2.3 |
 | Missing sound: trigger logs an error; relink via context menu only | SPEC FR-5.3.6 |
 | Per-sound trim multiplies the stored volume via one helper (`engine::effective_gain`); voices stay linear, boosts clip at master | SPEC FR-5.3.17 |
 | A gone output device keeps its stored endpoint; the slot plays on a reported substitute | SPEC FR-5.5.7 |
 | **None (silent) is a closed slot**, not an unconfigured one: the render thread is shut down, the choice is stored, and no substitute is resolved for it | SPEC FR-5.5.9 |
 | Blocked chords (`BLOCKED_CHORDS`) are never bindable — refused at capture, unbound at load; the sound survives | SPEC FR-5.7.11 |
-| Theme **file stem = id** (what settings stores), `name` field = display name; a vanished id falls back to Graphite with a warning and the id is corrected | SPEC FR-5.10.2/5.10.8 |
+| Theme **file stem = id** (what settings stores), `name` field = display name; a vanished id falls back to the **built-in** Graphite palette (not `Graphite.json`) with a warning, and the id is corrected | SPEC FR-5.10.2/5.10.8 |
 | **Chrome text is not selectable** (`interaction.selectable_labels = false`): copying text out of the log or About is deliberately lost | SPEC UI-9 |
 | No progress bar until duration is known | decided 2026-10-28 |
 | A user `Graphite.json` **is** the built-in seed file (Windows names are case-insensitive; the stem is the id) — there is no "alongside" case | decided 2026-10-29 |

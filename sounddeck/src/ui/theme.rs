@@ -15,8 +15,9 @@
 //! the same pass over an explicit folder, for tests); a pre-0.6 `<id>.md` is
 //! converted to JSON once on the way (see `migrate_markdown`). [`install`] is
 //! the only entry point that touches egui (fonts + style). The active palette is
-//! one `RwLock<Palette>` read through a generation-tagged thread-local snapshot,
-//! so a theme switch is visible to every `palette()` caller on the next frame.
+//! `RwLock<Current { id, palette }>`, read through a generation-tagged thread-local
+//! snapshot, so a theme switch is visible to every `palette()` caller on the next
+//! frame.
 
 use std::cell::Cell;
 use std::fs;
@@ -299,8 +300,10 @@ fn themes_dir() -> PathBuf {
 }
 
 /// Seed the five built-in themes only when the folder holds no theme file in
-/// either format (JSON, or Markdown that is about to be converted). Existing
-/// files are never overwritten.
+/// either format. [`reload_from`] converts Markdown first: a legacy file has
+/// either become JSON (so this returns) or stayed in place after a failed
+/// conversion (and the extension check still sees it). Existing files are never
+/// overwritten.
 fn seed_defaults(dir: &Path, warnings: &mut Vec<String>) {
     let has_themes = fs::read_dir(dir)
         .map(|entries| {

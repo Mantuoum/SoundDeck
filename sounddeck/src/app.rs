@@ -208,6 +208,9 @@ const GAIN_DIALOG_STEP_DB: f32 = 0.5;
 /// The dialog's slider range: the engine's own limits, never a copy of them.
 const GAIN_DIALOG_RANGE: std::ops::RangeInclusive<f32> = SOUND_GAIN_MIN_DB..=SOUND_GAIN_MAX_DB;
 
+/// Debounce between the first dirty change and the write (FR-5.1.4).
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(700);
+
 const DEVELOPER_NAME: &str = "Mantum";
 
 /// Personal links shown under the credit line in Settings -> General -> Support.
@@ -1043,12 +1046,17 @@ impl App {
                 ServiceEvent::Tray(command) => {
                     self.handle_tray(command, ctx);
                 }
+                ServiceEvent::Show => {
+                    // A second launch asked for the window (ENV-5). This is the
+                    // only path that also clears `hidden` and re-adds the tab.
+                    self.show_from_tray(ctx);
+                }
                 ServiceEvent::TrayReady(ok) => {
                     self.tray_available = ok;
                     if !ok {
                         self.log(
                             StatusKind::Warning,
-                            "System tray unavailable; close will quit the app.",
+                            "System tray unavailable; minimizing to the tray is off.",
                         );
                     }
                 }
@@ -1785,7 +1793,9 @@ impl App {
         for sound in &self.sounds {
             self.playback.ensure_lock(sound.id);
             let keep = ram_eligible(sound, self.active_library) && sound.ram;
-            self.playback.set_retain(sound.id, keep);
+            // Passive re-assert: a refusal or decode failure survives the tab
+            // round trip instead of being re-decoded and re-logged.
+            self.playback.sync_retain(sound.id, keep);
             if keep {
                 self.playback.ensure_loaded(sound.id);
             }
@@ -2433,6 +2443,11 @@ impl App {
         let Some(found) = resolve_device(&self.devices, id.as_deref(), name.as_deref()) else {
             return false;
         };
+        // Never retune a slot onto the endpoint the other slot owns: the router
+        // would close it with a warning instead of playing (FR-5.5.2).
+        if !device_is_free(&self.cfg, slot, &found.id) {
+            return false;
+        }
         let unchanged = id.as_deref() == Some(found.id.as_str())
             && name.as_deref() == Some(found.name.as_str());
         if unchanged {
@@ -2443,6 +2458,41 @@ impl App {
     }
 
     fn set_device(&mut self, slot: Slot, id: Option<String>) {
+        // One endpoint cannot serve both slots: the second stream would either be
+        // closed or double the mix. Refuse the choice and keep the device the slot
+        // already has (FR-5.5.2).
+        if let Some(chosen) = id.as_deref() {
+            if !device_is_free(&self.cfg, slot, chosen) {
+                let other = match slot {
+                    Slot::Monitor => Slot::Cable,
+                    Slot::Cable => Slot::Monitor,
+                };
+                let name = self
+                    .devices
+                    .iter()
+                    .find(|device| device.id == chosen)
+                    .map(|device| device.name.clone())
+                    .unwrap_or_else(|| chosen.to_string());
+                let (current_id, current_name) = slot_endpoint(&self.cfg, slot);
+                let kept = match current_id {
+                    Some(_) => match current_name {
+                        Some(name) => format!("It stays on \"{name}\"."),
+                        None => "It keeps its current device.".to_string(),
+                    },
+                    None if current_name.is_some() => "It stays silent.".to_string(),
+                    None => "It has no device yet.".to_string(),
+                };
+                self.log(
+                    StatusKind::Warning,
+                    format!(
+                        "\"{name}\" is already used by {}. {} {kept}",
+                        other.label(),
+                        slot.label()
+                    ),
+                );
+                return;
+            }
+        }
         let silent = id.is_none();
         let name = id.as_ref().and_then(|id| {
             self.devices
@@ -3358,7 +3408,7 @@ impl App {
         }
     }
 
-    fn status_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+    fn status_bar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             // Borrowed, not cloned: this runs once per frame while the newest
             // line usually has not changed at all.
@@ -3375,7 +3425,6 @@ impl App {
                 }
             });
         });
-        let _ = ctx;
     }
 
     fn main_page(&mut self, ui: &mut Ui) {
@@ -4001,41 +4050,24 @@ impl App {
         }
     }
 
-    /// Moves a whole dragged block so it sits where the target card was,
-    /// keeping the block's relative order.
+    /// Moves a whole dragged block to the target card's slot, keeping the
+    /// block's relative order.
+    ///
+    /// Dropping the block on one of its own cards changes nothing: the block
+    /// already sits where the user dropped it.
     fn reorder_sounds(&mut self, ids: &[u64], target: u64) {
-        if ids.is_empty() {
-            return;
-        }
-        // A single drag keeps the old remove-and-insert path exactly.
-        if ids.len() == 1 {
-            if move_sound_to_id(&mut self.sounds, ids[0], target) {
-                self.selection.set_single(ids[0]);
-                self.mark_dirty();
-            }
-            return;
-        }
-        let mut moved: Vec<Sound> = Vec::new();
-        let mut rest: Vec<Sound> = Vec::with_capacity(self.sounds.len());
-        for sound in self.sounds.drain(..) {
-            if ids.contains(&sound.id) {
-                moved.push(sound);
-            } else {
-                rest.push(sound);
-            }
-        }
-        let Some(position) = rest.iter().position(|sound| sound.id == target) else {
-            // The target was part of the block: leave the order unchanged.
-            rest.extend(moved);
-            self.sounds = rest;
-            return;
+        let moved = if ids.len() == 1 {
+            // A single drag keeps the old remove-and-insert path exactly.
+            move_sound_to_id(&mut self.sounds, ids[0], target)
+        } else {
+            move_block_to_id(&mut self.sounds, ids, target)
         };
-        for (offset, sound) in moved.into_iter().enumerate() {
-            rest.insert(position + offset, sound);
+        if moved {
+            if let Some(first) = ids.first() {
+                self.selection.set_single(*first);
+            }
+            self.mark_dirty();
         }
-        self.sounds = rest;
-        self.selection.set_single(ids[0]);
-        self.mark_dirty();
     }
 
     fn move_sound_to_library(&mut self, sound_id: u64, library_id: u64) {
@@ -4453,18 +4485,24 @@ impl App {
 
         settings_group(ui, "Memory", |ui| {
             let ram = self.playback_stats();
-            let enabled = ram.is_some();
-            // A partly loaded board is neither on nor off: show the half-knob
-            // instead of claiming "off". A click still loads everything.
+            // The row is the stored default plus a bulk apply to every
+            // RAM-eligible sound in the active library. With nothing eligible it
+            // still edits the default for the next hotkey sound, so it is never
+            // disabled. A partly loaded board shows the half-knob; a click loads
+            // everything.
             let mixed = matches!(ram, Some(RamState::Mixed));
-            let mut on = matches!(ram, Some(RamState::On));
+            let mut on = match ram {
+                Some(RamState::On) => true,
+                Some(RamState::Off | RamState::Mixed) => false,
+                None => self.cfg.preload_hotkey_sounds,
+            };
             if settings_toggle(
                 ui,
                 Id::unique("settings_ram"),
                 "Load hotkey sounds into RAM",
                 &mut on,
                 mixed,
-                enabled,
+                true,
             ) {
                 self.set_all_hotkey_ram(on);
             }
@@ -5709,14 +5747,22 @@ impl App {
             || self.meter_db.iter().any(|db| *db > -59.5)
             || self.meter_peak_db.iter().any(|db| *db > -59.5);
 
-        match (
+        let interval = match (
             self.show_settings && !flashing,
             moving || flashing || fading,
         ) {
             (_, false) => IDLE,
             (true, true) => SETTINGS_AUDIO,
             (false, true) => ANIM,
+        };
+        // A pending change must land within 700 ms of the change (FR-5.1.4),
+        // so the idle cadence must not stretch it to a full second. The deadline
+        // runs from the last save, which is never later than the change itself.
+        if self.dirty {
+            let remaining = SAVE_DEBOUNCE.saturating_sub(self.last_save.elapsed());
+            return interval.min(remaining.max(Duration::from_millis(1)));
         }
+        interval
     }
 
     fn poll_loop_state(&mut self) {
@@ -5736,7 +5782,7 @@ impl App {
     }
 
     fn save_debounced(&mut self) {
-        if self.dirty && self.last_save.elapsed() > Duration::from_millis(700) {
+        if self.dirty && self.last_save.elapsed() > SAVE_DEBOUNCE {
             self.save_now();
         }
     }
@@ -5867,7 +5913,7 @@ impl eframe::App for App {
                     .fill(theme::panel_deep())
                     .inner_margin(Margin::symmetric(12, 0)),
             )
-            .show(ui, |ui| self.status_bar(&ctx, ui));
+            .show(ui, |ui| self.status_bar(ui));
 
         let side = if self.show_settings {
             egui::Panel::left("settings_rail")
@@ -6148,6 +6194,47 @@ fn move_sound_to_id(sounds: &mut Vec<Sound>, id: u64, target: u64) -> bool {
     }
     let sound = sounds.remove(from);
     sounds.insert(to, sound);
+    true
+}
+
+/// Moves `ids` as one block to `target`'s slot, using the same rule as a single
+/// drag: a block dragged right lands after the card it was dropped on, one
+/// dragged left lands before it.
+///
+/// Returns false — and leaves the board untouched — when there is nothing to do:
+/// fewer than two ids, a target inside the block, or a target that is not on the
+/// board.
+fn move_block_to_id(sounds: &mut Vec<Sound>, ids: &[u64], target: u64) -> bool {
+    if ids.len() < 2 || ids.contains(&target) {
+        return false;
+    }
+    let Some(target_index) = sounds.iter().position(|sound| sound.id == target) else {
+        return false;
+    };
+    let Some(first) = sounds.iter().position(|sound| ids.contains(&sound.id)) else {
+        return false;
+    };
+    let mut moved: Vec<Sound> = Vec::with_capacity(ids.len());
+    let mut rest: Vec<Sound> = Vec::with_capacity(sounds.len());
+    for sound in sounds.drain(..) {
+        if ids.contains(&sound.id) {
+            moved.push(sound);
+        } else {
+            rest.push(sound);
+        }
+    }
+    let Some(position) = rest.iter().position(|sound| sound.id == target) else {
+        // Cannot happen — the target is on the board and not in the block — but
+        // never drop sounds if it does.
+        rest.extend(moved);
+        *sounds = rest;
+        return false;
+    };
+    let insert_at = position + usize::from(first < target_index);
+    for (offset, sound) in moved.into_iter().enumerate() {
+        rest.insert(insert_at + offset, sound);
+    }
+    *sounds = rest;
     true
 }
 
@@ -8409,6 +8496,21 @@ fn slot_endpoint(cfg: &storage::Settings, slot: Slot) -> (&Option<String>, &Opti
     }
 }
 
+/// True when `slot` may take `device_id`: the other output must not own it.
+///
+/// One endpoint cannot serve both slots - the second stream would either be
+/// closed or feed the endpoint two copies of the same mix - so the UI refuses
+/// the choice rather than changing the device behind the user's back
+/// (FR-5.5.2).
+fn device_is_free(cfg: &storage::Settings, slot: Slot, device_id: &str) -> bool {
+    let other = match slot {
+        Slot::Monitor => Slot::Cable,
+        Slot::Cable => Slot::Monitor,
+    };
+    let (other_id, _) = slot_endpoint(cfg, other);
+    other_id.as_deref() != Some(device_id)
+}
+
 /// Write both halves of a slot's endpoint at once, so an id and the label that
 /// describes it can never disagree.
 fn set_slot_endpoint(
@@ -8662,7 +8764,7 @@ fn build_board(
                 path: model::resolve_path(&sound.path),
                 hotkey,
                 volume: sound.volume.clamp(0.0, 1.0),
-                gain_db: sound.gain_db.clamp(SOUND_GAIN_MIN_DB, SOUND_GAIN_MAX_DB),
+                gain_db: clamp_gain_db(sound.gain_db),
                 // Only a bound sound can be retained (FR-5.3.5).
                 ram: hotkey.is_some() && sound.ram.unwrap_or(preload_hotkey_sounds),
                 library_id: library.id,
@@ -8971,6 +9073,83 @@ mod tests {
         );
         let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
         assert_eq!(ids, vec![2, 3, 1], "skipped drops never reorder");
+    }
+
+    #[test]
+    fn a_block_dropped_on_itself_does_not_move() {
+        let mut sounds = vec![
+            sound_with_id(1),
+            sound_with_id(2),
+            sound_with_id(3),
+            sound_with_id(4),
+        ];
+        assert!(
+            !move_block_to_id(&mut sounds, &[2, 3], 3),
+            "the target is inside the block"
+        );
+        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4], "the board is untouched");
+    }
+
+    #[test]
+    fn a_block_dragged_right_lands_after_the_target() {
+        let mut sounds = vec![
+            sound_with_id(1),
+            sound_with_id(2),
+            sound_with_id(3),
+            sound_with_id(4),
+        ];
+        assert!(move_block_to_id(&mut sounds, &[1, 2], 4));
+        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        assert_eq!(ids, vec![3, 4, 1, 2]);
+    }
+
+    #[test]
+    fn a_block_dragged_left_lands_before_the_target() {
+        let mut sounds = vec![
+            sound_with_id(1),
+            sound_with_id(2),
+            sound_with_id(3),
+            sound_with_id(4),
+        ];
+        assert!(move_block_to_id(&mut sounds, &[3, 4], 1));
+        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        assert_eq!(ids, vec![3, 4, 1, 2]);
+    }
+
+    #[test]
+    fn a_block_with_a_stale_target_is_skipped() {
+        let mut sounds = vec![sound_with_id(1), sound_with_id(2), sound_with_id(3)];
+        assert!(!move_block_to_id(&mut sounds, &[1, 2], 99));
+        let ids: Vec<u64> = sounds.iter().map(|sound| sound.id).collect();
+        assert_eq!(ids, vec![1, 2, 3], "a stale drop never reorders");
+    }
+
+    #[test]
+    fn a_device_owned_by_the_other_slot_is_refused() {
+        let cfg = storage::Settings {
+            monitor_device: Some("monitor-id".into()),
+            cable_device: Some("cable-id".into()),
+            ..Default::default()
+        };
+        assert!(!device_is_free(&cfg, Slot::Cable, "monitor-id"));
+        assert!(!device_is_free(&cfg, Slot::Monitor, "cable-id"));
+        assert!(device_is_free(&cfg, Slot::Monitor, "monitor-id"));
+        assert!(device_is_free(&cfg, Slot::Cable, "cable-id"));
+        assert!(device_is_free(&cfg, Slot::Cable, "third-id"));
+    }
+
+    #[test]
+    fn an_unconfigured_or_silent_slot_blocks_no_device() {
+        let cfg = storage::Settings {
+            monitor_device: Some("monitor-id".into()),
+            cable_device: None,
+            // A silent slot stores a label and no id, so it cannot conflict.
+            cable_name: Some(SILENT_DEVICE_LABEL.into()),
+            ..Default::default()
+        };
+        assert!(device_is_free(&cfg, Slot::Cable, "any-id"));
+        assert!(device_is_free(&cfg, Slot::Monitor, "any-id"));
     }
 
     #[test]

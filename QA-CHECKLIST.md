@@ -1,7 +1,8 @@
 # SoundDeck — manual QA checklist
 
-**Last checked:** v0.4.0 — the 2026-10-28 annotated pass. Full passes run every few
-versions, not every version (see AGENTS.md §8).
+**Last checked:** v0.6.0 build, but the walk itself is the 2026-10-28 annotated v0.4.0
+pass; the items below were reconciled with the code on 2026-12-04. Full passes run every
+few versions, not every version (see AGENTS.md §7, QA loop).
 
 Walk the app top to bottom in this order. Each item: **Do** → **Expect**. Tick what
 passes; for anything else write `ID · what you did · what happened` (screenshots help).
@@ -10,7 +11,7 @@ landed, so §8 expects no dialog.
 
 **Before you start**
 
-- [ ] Copy `sounddeck\review\config\` somewhere safe. Sections 12–14 mutate settings,
+- [ ] Copy `review\config\` somewhere safe. Sections 12–14 mutate settings,
       and **Import replaces the whole board**. (The app never touches audio files, but
       the board itself can go.)
 - [x] Test at 960×540 and once more at 1200×800; note the window scale you use (SPEC
@@ -24,8 +25,8 @@ landed, so §8 expects no dialog.
 | A Win hotkey (e.g. `Win+A`) also opens Action Center | Pass-through is a settled decision; the chord reaches Windows too (README warns) |
 | A streamed sound shows **no progress line** the first time it plays | Progress appears only after the length probe lands (next trigger) — settled |
 | An empty library is deleted **without the delete dialog** | Nothing to move or remove, so the question has one possible answer (FR-5.2.3) |
-| A device unplugged **at launch** is forgotten (falls back silently) | Device auto-rebind is a future item; runtime unplug IS reported |
-| Startup warnings are silent in release | Decided 2026-10-28 (no `startup.log`) |
+| A device unplugged while the app is closed keeps its stored endpoint | The slot plays on a reported substitute (Windows default; Cable prefers a cable/virtual device) and returns to the stored device when it is plugged in and devices are refreshed (FR-5.5.7) |
+| Startup warnings still appear in release | They are activity-log lines, not a `startup.log` file: recovery from `.tmp`/`.bak`, device substitution, corrupt or skipped theme, unreadable legacy config (FR-5.1.2, FR-5.12.4) |
 | OS-level hotkeys (including stop-all) still fire while a modal is open | Pass-through is settled: the hook never swallows a key. Board shortcuts do stand down |
 
 ---
@@ -53,7 +54,7 @@ landed, so §8 expects no dialog.
 - [x] Minimize (default settings) → button in **taskbar**; restore works.
 - [x] Settings → Window → **Minimize to tray ON** → minimize hides to tray (no taskbar button); restore via tray; app does **not** instantly re-hide after restoring (stale-minimize guard).
 - [x] Close button / Alt+F4 → saves and **quits** (there is no close-to-tray).
-- [x] While hidden: CPU near zero (Task Manager), hotkeys still fire (test one). - 0.5% overall util ceiling
+- [x] While hidden: CPU near zero (Task Manager), hotkeys still fire (test one). - ceiling 0.3 % of total CPU
 
 ## 3. Adding sounds
 
@@ -68,7 +69,7 @@ landed, so §8 expects no dialog.
 - [x] Click a card → sound plays; audio comes out of **both** Monitor and Cable simultaneously (listen on both).
 - [x] Click another card mid-play → previous sound **fades out** (exclusive playback, no overlap). Retriggering the same card also restarts cleanly — no clicks/pops at either edge.
 - [x] **Space** plays the selected card; context menu **Stop** stops just that sound.
-- [ ] Volume bar on the card: drag → percent updates (log feel: small moves at the bottom matter); mouse **wheel** over it adjusts and **does not scroll the page**; value persists after restart. *(B10 fixed — the bar consumes the wheel on every frame the pointer is over it; re-check on cards, list rows and the sidebar sliders. No speaker glyph on any bar any more — B5.)*
+- [ ] Volume bar on the card: drag → percent updates (log feel: small moves at the bottom matter); mouse **wheel** over it adjusts and **does not scroll the page** (except while the bar is being dragged, when the drag owns the value); value persists after restart. *(B10 fixed — the bar consumes the wheel whenever the pointer is over it and it is not dragging; re-check on cards, list rows and the sidebar sliders. No speaker glyph on any bar any more — B5.)*
 - [ ] Context menu **Set gain…** (sits between Stop and Rename) opens the trim dialog: slider over **−12.0…+12.0 dB in 0.5 dB steps**; the numeric field and the slider follow each other both ways; typing `40` clamps to `+12.0 dB` and `-40` to `-12.0 dB`; garbage (`abc`, empty, `--`) is ignored — no panic, no NaN; the sign is always shown (`+3.0 dB`, `0.0 dB`); **OK** applies to a sound that is **already playing**; **Cancel / Esc / X / backdrop click** leave the trim untouched.
 - [x] Progress line: visible mid-playback on a previously played/short file; **first** trigger of a freshly added streamed file may show none — then appears on the next play.
 - [-] **Missing file** (rename a file on disk, then click its card) → status bar shows `"name": file missing - right-click > Locate`; **no file dialog opens**; repeated clicks refresh the line (no log spam).
@@ -88,7 +89,7 @@ landed, so §8 expects no dialog.
 ## 6. Select, rename, remove, undo
 
 - [x] Click a card → selection highlight; **F2** opens rename; Esc cancels (name unchanged); typing + Enter/Save applies; empty name is rejected.
-- [ ] **Multi-select**: Ctrl+click adds/removes several cards (no play); Shift+click takes the range from the last clicked card; drag on empty grid space draws a box and selects what it touches; a plain click still plays and collapses the selection. **Delete** removes them all with one `Ctrl+Z` restore at the original positions. Right-click a selected card → **Move N sounds to ▸** moves the whole set; dragging one selected card drags the block. A right-click on an unselected card picks just that card first.
+- [ ] **Multi-select**: Ctrl+click adds/removes several cards (no play); Shift+click takes the range from the **anchor** (the last plain- or Ctrl-clicked card); drag on empty grid space draws a box and selects what it touches; a plain click still plays and collapses the selection. **Delete** removes them all with one `Ctrl+Z` restore at the original positions. Right-click a selected card → **Move N sounds to ▸** moves the whole set; dragging one selected card drags the block. A right-click on an unselected card picks just that card first.
 - [x] **Delete** removes the selected sound; status line confirms.
 - [x] **Ctrl+Z** restores it at its **original position** with volume/hotkey intact and **no false "missing" flag** if the file exists.
 - [x] Ctrl+Z with nothing to undo → "Nothing to undo" (info, not error).
@@ -120,7 +121,7 @@ landed, so §8 expects no dialog.
 - [x] Context menu **Set hotkey…** → modal shows the chord as you press it; **Esc** cancels; Save stores it; the pill shows `Ctrl+Shift+X` style text.
 - [x] Click the pill → capture modal prefilled with the current chord; **Clear hotkey** (menu) removes it; sound still plays by click.
 - [x] **Duplicate refusal**: give sound B a chord already on sound A → Save disabled with "already used by …" (name shown). Same against the **stop-all** chord, both directions.
-- [-] **Unbind-on-conflict**: set the stop-all hotkey to a chord a sound owns → the **sound** loses its hotkey (pill empty, warning in activity log, RAM chip gone); stop-all works. [Impossible to test]
+- [-] **Unbind-on-conflict**: only reachable by hand-editing `libraries.json` (or importing a bundle): the capture dialog refuses a taken chord in both directions. Set a sound's chord equal to a stored stop-all chord, relaunch → the **sound** loses its hotkey (pill empty, warning in activity log, RAM chip gone); stop-all works. [Impossible to reach from the UI]
 - [x] Hand-edit a duplicate chord into `libraries.json`, restart → deterministic: first sound in tab order keeps it; the other is unbound with a warning.
 - [ ] Bare key hotkey (`F8`) works; chord with Win (`Win+X`) binds from the capture modal **and** fires (while also triggering Windows — known). *(B8 fixed: the modal folds the physical Win key into the chord, and derives it from the physical keyboard when the shell swallowed the event.)*
 - [ ] **Blocked chords**: in the capture modal press `Ctrl+C` / `Ctrl+V` / `Ctrl+Z` / `Space` / `Delete` / `F2` / `Alt+F4` → the dialog shows exactly `Ctrl+C is a system shortcut and can't be used` and **Save does nothing** (nothing changes, no toast). Then hand-edit a blocked chord into `libraries.json` (a sound's `hotkey` and the stop-all key), relaunch → both are **unbound** with a warning in the activity log, the sounds stay on the board and still play by click.
@@ -130,7 +131,7 @@ landed, so §8 expects no dialog.
 ## 10. Sidebar: devices, volumes, meter
 
 - [ ] Monitor & Cable dropdowns list devices + "None (silent)"; pick a different device → audio moves there (a running sound may restart on the new route — note what you hear). A long device name (e.g. `Headphones (High Definition Audio Device)`) truncates with `...` inside the button; the volume `100%` and the Gain `0.0 dB` stay inside the sidebar at 960×540 instead of being clipped.
-- [ ] **"None (silent)" closes the slot**: switch a slot to None **while a sound is playing** → that output goes silent at once (the other keeps playing) and stays silent after a restart; the stored choice is not re-resolved to a device. *(B6 fixed — silence is stored as the slot's name with an empty id, so the substitute rule never applies to it.)*
+- [ ] **"None (silent)" closes the slot**: switch a slot to None **while a sound is playing** → that output goes silent at once (the other keeps playing) and stays silent after a restart; the stored choice is not re-resolved to a device. *(B6 fixed — silence is stored as the slot's name with a `null` id, so the substitute rule never applies to it.)*
 - [x] Dropdown context **Refresh devices** works; a renamed device shows its new name after refresh.
 - [x] Volume sliders: drag moves the % label; **link toggle** makes one slider move both; unlink and they separate; values persist.
 - [ ] Master gain: 0…+12 dB, audible at max; label shows `+3.0 dB` style with sign; hidden when "Show gain slider" is off (Settings → Window). **Right-click on the slider snaps it back to `0.0 dB`** without starting a drag or disturbing the output levels (B9).
@@ -156,7 +157,7 @@ landed, so §8 expects no dialog.
 > screen; walk the list again.
 
 - [ ] Opens via sidebar **Settings** and **Ctrl+,**; left rail: Back, Playback, Appearance, Window, **General** (pinned bottom); **Esc** leaves.
-- [ ] **Playback** — Looping (loop switch, **Loop file** row + name/state detail, **Send to Monitor** / **Send to Cable**), Memory (**Load hotkey sounds into RAM** — purple half-knob when partly loaded, a click loads all; Show RAM state) and Hotkeys (stop-all switch + **Key** row). Every control saves immediately (no Apply button).
+- [ ] **Playback** — Looping (loop switch, **Loop file** row + name/state detail, **Send to Monitor** / **Send to Cable**), Memory (**Load hotkey sounds into RAM** — purple half-knob when partly loaded, a click loads all, never disabled: on an empty board it edits the stored default; Show RAM state; RAM budget) and Hotkeys (stop-all switch + **Key** row). Every control saves immediately (no Apply button).
 - [ ] **Stop-all key row**: **Set**/**Change** opens the same capture modal as a sound hotkey; a taken chord is refused with its owner named; **Clear** removes the binding and the feature stays on; the sidebar card is now only a **Stop all** button (no pill).
 - [ ] **Appearance** — theme dropdown switches live; **Theme files → Reload** re-reads disk; **Animate the interface** off → hovers/presses/fades snap instantly (and CPU drops).
 - [ ] **Window** — System tray (Minimize to tray); Sidebar (Show master gain); Tab navigation (Cycle tabs with Ctrl+Tab, hover for the explanation).
@@ -166,7 +167,7 @@ landed, so §8 expects no dialog.
 - [ ] **Export configuration** → save dialog → `.json` written where you chose; open it: readable, contains settings + libraries.
 - [ ] **Import configuration**: cancel → nothing changes. Confirm → board **replaced live** (counts, tabs, hotkeys rebind; log summary). Import your earlier export → board restored exactly.
 - [ ] Import a **corrupt** file / a hand-made newer-version bundle → clear rejection message, board untouched.
-- [ ] **Wide/narrow layout**: at ≥1200 px the main column and the info column are side by side; narrowing stacks the info panels under the main column (nothing disappears); at every width the row labels start on one line and every control's right edge matches the card's other rows.
+- [ ] **Wide/narrow layout**: at a window of about 1200 px (938 px of content) the main column and the info column are side by side — Playback and General only; Appearance and Window stay single-column; narrowing stacks the info panels under the main column (nothing disappears); at every width the row labels start on one line and every control's right edge matches the card's other rows.
 - [ ] While Settings is open: board shortcuts are dead (except Ctrl+Q/Ctrl+,); modals opened from Settings are **centred over the settings content**, not 150 px left of centre (B13 — re-check the capture, rename, gain, log, import and reset modals).
 
 ## 13. Themes
@@ -190,14 +191,14 @@ landed, so §8 expects no dialog.
 - [ ] Add a file whose header gives no duration (a VBR MP3 with no Xing header is the usual case) with a hotkey → it is decoded and preloaded if it fits, not refused to disk; chip consistent.
 - [ ] Add **17+ hotkey sounds** → cache stops at 16 sounds / the budget; the excess streams and plays fine; log explains; LRU = least-recently-used gets evicted first; **playing sound is never evicted**. [untested ]
 - [ ] **Skip-and-continue (B1)**: with the RAM pill, load a batch that contains **one** file that can never fit (one longer than the per-sound bound, or bigger than the budget) → the rest of the batch still preloads (chips fill), only the over-budget sound stays on disk, and it is logged **once** — re-asserting the same retention (e.g. clicking the same tab again) does not re-decode or re-log it; only a real change of the per-sound RAM flag retries.
-- [ ] The refusal wording reads `"name" is too big; Streaming from disk` for the size caps, `"name" is too long; Streaming from disk` for a sound past the per-sound bound, and `"name" has no audio` for an empty/corrupt file (B2).
+- [ ] The refusal wording reads `"name" is too big; Streaming from disk` for the size caps, `"name" is too long; Streaming from disk` for a sound past the per-sound bound, `"name" streams from disk: the 16 sound preload limit is reached` for the count cap, and `"name" streams from disk: the process memory usage could not be read` when the ceiling cannot be measured. An **empty or corrupt** file is a load failure instead: `Could not load "name": Decoded audio is empty` (or the decoder's message), and the sound stays on the board (B2).
 - [x] Context menu RAM block (hotkey sounds): **Keep in RAM** / **Play from disk** / **Reload in RAM** do what they say; chip updates.
 - [x] Switch tabs → other tab's sounds drop out of RAM (chip/pill counts change).
 
 ## 15. Modals & keyboard matrix
 
 - [x] All modals (capture, rename, delete library, set gain, import confirm, reset confirm, activity log): transparent backdrop (board visible, input blocked, **no dim**), red-hover X, backdrop click cancels, Esc cancels.
-- [x] Esc ladder: open a menu → Esc closes it; then Settings → Esc leaves; then search → Esc clears; then (with audio) Esc stops playback.
+- [x] Esc ladder: open a menu → Esc closes it; then Settings → Esc leaves; then search → Esc clears; then (with a selection) Esc clears the selection; then (with audio) Esc stops playback.
 - [x] Activity log: shows load/device/save/hotkey events; capped at 200 entries; **identical consecutive messages collapse** into one refreshed entry; timestamps look right.
 - [x] Shortcuts table from README works as documented (Ctrl+O/F/L/,/Z/Q, Delete, Space, F2, Esc; `Ctrl+Tab`/`Ctrl+Shift+Tab` only with the opt-in on).
 
@@ -214,7 +215,7 @@ landed, so §8 expects no dialog.
 
 ## 17. Idle & performance sanity
 
-- [x] Idle 2 minutes visible: Task Manager CPU ≈ 0 %, memory stable (~70 MB + cache).
+- [x] Idle 2 minutes visible: Task Manager CPU ≈ 0 %, memory stable (~60 MB + cache).
 - [-] Hidden 2 minutes: same or lower; no repaint flicker (check `--stats` if curious).
 - [ ] Play 20 different sounds in a row → memory plateaus (cache caps hold), no leaks, all later plays still instant for RAM-resident ones.
 - [x] UI stays smooth while a long stream plays (search, scroll, rename during playback).
@@ -224,8 +225,8 @@ landed, so §8 expects no dialog.
 - [x] Hotkey spam (10×/sec for 10 s) → exclusive playback keeps up, no clicks, no stuck voice, no stuck hotkey afterwards.
 - [x] Switch audio device **while** playing; change volumes mid-play; toggle link mid-drag.
 - [x] ~2-minute file streams to the end correctly (progress reaches 100 %, voice stops).
-- [ ] A > 20-minute file → rejected with a clear message, app healthy.
-- [x] Rename to an existing name (duplicates allowed?), rename to spaces only, rapid renames.
+- [ ] A > 20-minute file **plays streamed** and is never kept in RAM; the log says it streams, the app stays healthy. (The 20-minute rule is a preload bound, not a rejection — FR-5.3.10.)
+- [x] Rename to an existing name (sound names may duplicate; library names must stay unique), rename to spaces only, rapid renames.
 - [x] Window at 860×500: sidebar compacts (labels/dB scale hide), nothing clipped; maximize at 1920×1080+: settings column readable, board list centred (1100 px cap).
 - [ ] 150 % / 200 % Windows scaling: everything usable (not pixel-perfect per SPEC). [untested ]
 

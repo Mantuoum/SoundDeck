@@ -69,7 +69,9 @@ fn single_instance() -> Instance {
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
-            hotkeys::focus_main_window();
+            // A raw restore cannot clear the other process's hidden state, so
+            // ask its service to run `show_from_tray` (ENV-5).
+            hotkeys::request_show();
             return Instance::AlreadyRunning;
         }
         Instance::Primary(Some(handle))
@@ -125,8 +127,9 @@ fn append_crash_line(path: &std::path::Path, line: &str) -> bool {
     }
 }
 
-/// `panic = "abort"` means a panic is a process kill with no console and no
-/// unwinding. Write the reason next to the executable so it can be reported; when
+/// In a release build `panic = "abort"` means a panic is a process kill with no
+/// console and no unwinding (a dev build unwinds after the hook). Write the reason
+/// next to the executable so it can be reported; when
 /// that folder is not writable, write it to `%TEMP%` instead (where `--stats`
 /// already reports) rather than losing it.
 fn install_panic_hook() {

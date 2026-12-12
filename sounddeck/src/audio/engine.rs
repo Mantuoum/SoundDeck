@@ -528,12 +528,15 @@ impl Engine {
             _ => false,
         };
         if same_id {
+            // The UI refuses this choice, so reaching here means a hand-edited
+            // config: keep the first slot and close the second rather than feed
+            // one endpoint two copies of the same mix.
             let name = desired[0]
                 .as_ref()
                 .map(|r| r.name.clone())
                 .unwrap_or_default();
             let _ = self.events_tx.send(AudioEvent::Warning(format!(
-                "\"{name}\" is selected for both Monitor and Cable. Using it once."
+                "\"{name}\" is used by both outputs. Monitor keeps it; Cable stays silent."
             )));
             desired[1] = None;
         }
@@ -573,12 +576,9 @@ impl Engine {
         }
     }
 
-    /// Plays a buffer. `gain` is a **linear** gain (the caller's stored volume
-    /// already multiplied by the sound's dB trim, see [`effective_gain`]); it may
-    /// exceed `1.0` for a boosted sound and is clamped by the master stage.
     /// Whether a slot's render thread is running right now. The UI asks this
     /// instead of assuming "not ready" until the next event, so a route that did
-    /// not need restarting still reports its real state (FR-5.5.8). A thread that
+    /// not need restarting still reports its real state (FR-5.5.7). A thread that
     /// failed to open its endpoint has already exited, so this cannot report a
     /// broken device as running for long.
     pub fn device_running(&self, slot: Slot) -> bool {
@@ -593,6 +593,9 @@ impl Engine {
             .unwrap_or(false)
     }
 
+    /// Plays a buffer. `volume` is a **linear** gain (the caller's stored volume
+    /// already multiplied by the sound's dB trim, see [`effective_gain`]); it may
+    /// exceed `1.0` for a boosted sound and is clamped by the master stage.
     pub fn play(&self, sound_id: u64, samples: Arc<Vec<f32>>, volume: f32) {
         if self.report_mixer_failure() {
             return;

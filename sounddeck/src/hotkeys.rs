@@ -282,9 +282,12 @@ const KEYS: &[KeySpec] = &[
     KeySpec::new("X", b'X' as u32, &[egui::Key::X]),
     KeySpec::new("Y", b'Y' as u32, &[egui::Key::Y]),
     KeySpec::new("Z", b'Z' as u32, &[egui::Key::Z]),
-    // Numpad. egui has one key per character, so the numpad arrives as `Num0..=Num9`
-    // exactly like the digit row and none of these may claim an egui key: the
-    // capture path reads the physical key instead (`capture_vk`).
+    // Numpad. egui has one key per character, so the numpad digits arrive as
+    // `Num0..=Num9` exactly like the digit row, and none of these may claim an
+    // egui key: the capture path reads the physical key instead (`capture_vk`).
+    // The five operators cannot be recovered that way today (egui maps Add→`=`,
+    // Subtract→`-`, Divide→`/`, and has no Multiply/Decimal key), so they are
+    // parse-only — a hand-edited binding works, the dialog cannot create one.
     KeySpec::new("NumPad0", VK_NUMPAD0, &[]),
     KeySpec::new("NumPad1", VK_NUMPAD0 + 1, &[]),
     KeySpec::new("NumPad2", VK_NUMPAD0 + 2, &[]),
@@ -353,8 +356,9 @@ fn vk_from_egui(key: egui::Key) -> Option<u32> {
 }
 
 /// The numpad key that reports the same character as a digit-row key, `None` for
-/// every other key — so only the ten digits (the only ambiguous pair) consult the
-/// physical state during capture.
+/// every other key — so only the ten digits consult the physical state during
+/// capture. The operator keys (`+`, `-`, `/`) also collide in egui but have no
+/// physical re-check yet, so they stay parse-only.
 fn numpad_sibling(vk: u32) -> Option<u32> {
     let digit = vk.checked_sub(b'0' as u32)?;
     if digit < 10 {
@@ -416,11 +420,13 @@ const fn plain_chord(vk: u32) -> Hotkey {
     }
 }
 
-/// Chords that are never bindable: the Windows editing/menu set and this app's
-/// own board shortcuts. Capture refuses them (see [`blocked_reason`]) and a chord
-/// that reaches the config by hand is unbound at load, so the two paths cannot
-/// disagree. `Ctrl+Z` is both the Windows undo and the board's undo — listed once;
-/// plain `Delete` is the dialog's "clear" key, so its entry only bites at load.
+/// Chords that are never bindable: the Windows editing/menu set and the app-local
+/// shortcuts SPEC FR-5.7.11 lists exactly. Capture refuses them (see
+/// [`blocked_reason`]) and a chord that reaches the config by hand is unbound at
+/// load, so the two paths cannot disagree. `Ctrl+Z` is both the Windows undo and
+/// the board's undo — listed once. `Esc` and `Ctrl+Tab` are deliberately absent:
+/// `Esc` cancels the capture dialog, and `Ctrl+Tab` stays bindable even when tab
+/// cycling is on.
 const BLOCKED_CHORDS: &[Hotkey] = &[
     // Windows editing set.
     ctrl_chord(b'C' as u32),
@@ -639,9 +645,10 @@ where
 }
 
 /// Keys the hook treats as held. Fixed capacity, because the hook runs on every
-/// keystroke and must not allocate: a physical keyboard cannot press more
-/// distinct keys at once than this, and if it somehow does, the extra keys are
-/// simply not tracked (chords keep working, that key's auto-repeat guard opens).
+/// keystroke and must not allocate: 16 covers every modifier plus several letters.
+/// An NKRO keyboard can exceed it; extras are simply not tracked, so that key's
+/// auto-repeat guard opens, and if a *modifier* is the one dropped the chord stops
+/// matching until the next press rather than firing wrong.
 const HELD_CAPACITY: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -714,6 +721,9 @@ pub enum ServiceEvent {
     Pressed(u64),
     StopAll,
     Tray(TrayCommand),
+    /// A second launch asked the running instance to come back: clear the
+    /// tray-hidden state and re-add the taskbar tab (`App::show_from_tray`).
+    Show,
     TrayReady(bool),
     Fatal(String),
 }
@@ -835,6 +845,18 @@ pub fn focus_main_window() {
     unsafe { win::focus_main_window() }
 }
 
+/// Ask this executable's window — including one hidden in the tray — to come
+/// back.
+///
+/// The raw `ShowWindow` in [`focus_main_window`] restores the HWND but cannot
+/// clear the running `App`'s hidden state, so it would stay unpainted and
+/// taskbar-less. This posts a message the service turns into
+/// [`ServiceEvent::Show`], which makes the UI thread run `show_from_tray`.
+#[cfg(windows)]
+pub fn request_show() {
+    unsafe { win::request_show() }
+}
+
 #[cfg(windows)]
 pub fn main_window_minimized() -> bool {
     unsafe { win::main_window_minimized() }
@@ -892,6 +914,8 @@ mod win {
     const TRAY_MSG: u32 = WM_APP + 1;
     const PLAY_MSG: u32 = WM_APP + 3;
     const STOP_MSG: u32 = WM_APP + 4;
+    /// Posted by a second launch to bring this window back from the tray.
+    const SHOW_MSG: u32 = WM_APP + 5;
     /// Long enough for `model::WINDOW_TITLE` plus any suffix the OS appends.
     const TITLE_BUFFER: usize = 256;
     const MENU_SHOW: usize = 1;
@@ -1234,6 +1258,16 @@ mod win {
                 }
                 LRESULT(0)
             }
+            SHOW_MSG => {
+                // Restore the window immediately (the UI thread may be parked
+                // in a 1 s hidden tick), then report it so the app clears its
+                // hidden flag and re-adds the taskbar tab.
+                focus_main_window();
+                if let Some(state) = state {
+                    state.emit(ServiceEvent::Show);
+                }
+                LRESULT(0)
+            }
             WAKE_MSG => {
                 if let Some(state) = state {
                     process_commands(hwnd, state);
@@ -1432,6 +1466,18 @@ mod win {
         }
     }
 
+    /// Ask the running instance's service thread to bring the window back.
+    ///
+    /// Posting instead of only restoring the HWND lets the owner clear its own
+    /// hidden state (painting, taskbar tab, focus), which another process
+    /// cannot touch.
+    pub unsafe fn request_show() {
+        let hwnd = main_window();
+        if !hwnd.is_invalid() {
+            let _ = PostMessageW(Some(hwnd), SHOW_MSG, WPARAM(0), LPARAM(0));
+        }
+    }
+
     /// Cached handle of this executable's main window. The window lives for the
     /// whole process, so the expensive enumeration runs at most once and the
     /// minimize poll then costs one `IsIconic` (NFR-8.1: no window enumeration
@@ -1456,8 +1502,9 @@ mod win {
     ///
     /// A minimized window still owns a taskbar button, which is exactly what
     /// "minimize to tray" is not supposed to leave behind. `ITaskbarList` is the
-    /// documented way to drop it without touching the window styles; failures
-    /// are ignored because the worst case is a stray button, not bad audio.
+    /// documented way to drop it without touching the window styles. A failure
+    /// leaves a taskbar button on a window the user asked to hide (FR-5.8.6), so
+    /// this is not purely cosmetic; reporting it is a `plan.md` item.
     pub unsafe fn set_taskbar_tab(visible: bool) {
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,

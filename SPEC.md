@@ -7,8 +7,9 @@
 | Status | Living document; update it with the code |
 | Keywords | **MUST**, **SHOULD**, **MAY** as defined in RFC 2119 |
 
-This is the behavioural contract. `README.md` is the user manual, `ARCHITECTURE.md`
-is the implementation map, and `plan.md` (local, untracked) is the decision log.
+This is the behavioural contract. `sounddeck/README.md` is the user manual that ships in
+the release zip, `README.md` is the project page, `ARCHITECTURE.md` is the implementation
+map, and `plan.md` (local, untracked) is the current work list.
 
 ---
 
@@ -29,8 +30,8 @@ specification:**
   triggering keystroke. A hotkey that plays a sound also types its key elsewhere.
   This is a product decision, not an omission.
 - **Exclusive playback** (FR-5.4.1): every new trigger fades out all current voices,
-  including a retrigger of the same sound. Sounds never overlap. Also a product
-  decision.
+  including a retrigger of the same sound. Voices overlap only for the 5 ms fade-out.
+  Also a product decision.
 
 ## 2. Scope
 
@@ -65,12 +66,12 @@ specification:**
 | ID | Requirement |
 | --- | --- |
 | ENV-1 | Windows 10 1809 or newer, x86-64. WASAPI shared mode only. |
-| ENV-2 | Portable: no installer, no registry writes, no `%APPDATA%` state. All state lives in `config/` beside the executable. |
-| ENV-3 | The folder MUST be movable; paths inside it are stored relative. |
+| ENV-2 | Portable: no installer, no registry writes, no `%APPDATA%` state. All user state lives in `config/` beside the executable. Diagnostics logs are the only files written elsewhere: `%TEMP%` for `--stats`, and `%TEMP%` as the `crash.log` fallback (FR-5.12.5). |
+| ENV-3 | The folder MUST be movable; paths inside it are stored relative while the file still resolves. |
 | ENV-4 | No network access at runtime. No telemetry, no accounts, no update checks. |
-| ENV-5 | One instance per executable path; a second launch focuses the first and exits. |
+| ENV-5 | One instance per executable path; a second launch brings the first back from the tray, focuses it, and exits. |
 | ENV-6 | Audio decoding uses Symphonia only. FFmpeg is not a dependency. |
-| ENV-7 | Distribution is a zip containing SoundDeck.exe, README.md and LICENSE; no installer, no config, no audio. |
+| ENV-7 | Distribution is a zip containing `SoundDeck.exe`, `README.md` (the manual), `LICENSE` and `Satoshi-FFL.txt` at its root; no installer, no user config, no audio. `config/themes/` is seeded on first launch (FR-5.10.1). |
 | ENV-8 | The UI targets 100 % Windows scaling; other factors MUST remain usable, not pixel-perfect. |
 
 ## 5. Functional requirements
@@ -92,7 +93,7 @@ specification:**
 | --- | --- |
 | FR-5.2.1 | A fresh config MUST contain one library named `Main` (id 1) and no sounds. |
 | FR-5.2.2 | Libraries MUST be addable, renamable and deletable; the last remaining library MUST NOT be deletable. |
-| FR-5.2.3 | Deleting a library MUST ask, in a confirmation dialog, whether to move its sounds to a remaining library the user chooses or to remove the sounds from the board; cancelling MUST leave the library untouched. Removing sounds MUST NOT touch their files (FR-5.3.14). A library that holds no sounds MUST be deleted straight away, without the dialog — there is nothing to move or remove — and the log line names it as `Deleted "<name>"` with no count. |
+| FR-5.2.3 | Deleting a library MUST ask, in a confirmation dialog, whether to move its sounds to a remaining library the user chooses or to remove the sounds from the board; cancelling MUST leave the library untouched. Removing sounds MUST NOT touch their files (FR-5.3.14). The dialog MUST NOT be shown when the library holds no sounds — there is nothing to move or remove, so it is deleted straight away and the log line names it as `Deleted "<name>"` with no count. |
 | FR-5.2.4 | Exactly one library is active at a time; the active tab is persisted. |
 | FR-5.2.5 | The active library selects which sounds are shown and which hotkeys are registered. |
 | FR-5.2.6 | Sounds MAY be dragged between libraries and reordered inside one. |
@@ -110,8 +111,8 @@ specification:**
 | FR-5.3.7 | Removing sounds MUST be undoable once: `Ctrl+Z` restores the whole last removal batch at each sound's original index. |
 | FR-5.3.8 | Search MUST filter the active library by display name and by file name, case-insensitively. |
 | FR-5.3.9 | Board layout MUST support grid and list; the choice is persisted. |
-| FR-5.3.10 | A sound longer than 20 minutes MUST be rejected by the decoder with a clear message. |
-| FR-5.3.11 | Decoded audio retained in memory MUST stay within the RAM budget and 16 sounds. The budget is a setting (`ram_budget_mb`, default 32 MB, range 16–512 MB). A single sound may use the whole budget, but never more than 128 MB, so one trigger cannot spike the process. Admission MUST be decided on the **decoded** byte count: the container estimate is only a fast reject for a clearly oversized file (5 % tolerance), and a sound whose container reports no duration MUST be decoded and weighed rather than refused. A sound the cache cannot admit MUST NOT evict anything, MUST be skipped while the rest of the preload batch continues, and its refusal MUST be logged once per verdict (re-asserting the same retention MUST NOT decode or log it again). |
+| FR-5.3.10 | The 20-minute limit applies to **preloading** only: a sound longer than 20 minutes cannot be kept in RAM and streams from disk instead. It MUST NOT be rejected from the board for its length alone. |
+| FR-5.3.11 | Decoded audio retained in memory MUST stay within the RAM budget and 16 sounds. The budget is a setting (`ram_budget_mb`, default 32 MB, range 16–512 MB). A single sound may use the whole budget, but never more than 128 MB, so one trigger cannot spike the process. Lowering the budget trims the cache at once, but MUST NOT evict a sound that is currently sounding: the cache may sit over budget until the next admission. Admission MUST be decided on the **decoded** byte count: the container estimate is only a fast reject for a clearly oversized file (5 % tolerance), and a sound whose container reports no duration MUST be decoded and weighed rather than refused. A refusal the cache cannot pay for MUST evict nothing, MUST skip that sound while the rest of the preload batch continues, and MUST be logged once per verdict — re-asserting the same retention (the tab-switch sync) MUST NOT decode or log it again, and the verdict MUST survive leaving and re-entering the sound's library. |
 | FR-5.3.12 | A sound that is not resident MUST stream from disk through a bounded channel. It MUST NOT be fully decoded into memory in order to be played once. |
 | FR-5.3.13 | The stream channel MUST default to 8 chunks of 1024 frames (~170 ms) and MUST be raised to 16 only if the `--stats` underrun counter or a listening test shows cracks. |
 | FR-5.3.14 | SoundDeck MUST NOT create, rename, move or delete audio files. Renaming a card or removing a sound changes the board only. |
@@ -128,9 +129,9 @@ specification:**
 | --- | --- |
 | FR-5.4.1 | Playback MUST be exclusive per board: a new trigger fades out every voice that is still sounding, including a previous instance of the same sound. |
 | FR-5.4.2 | Fades MUST be 2.5 ms in and 5 ms out, so triggers never click. |
-| FR-5.4.3 | All sources MUST be converted to 48 kHz stereo `f32` before mixing; device rates are handled by a stateful resampler in the device thread. |
+| FR-5.4.3 | All sources MUST be converted to 48 kHz stereo `f32` before mixing; device rates are handled by a stateful resampler in the device thread. A mono source is duplicated to L=R; a source with more than two channels (5.1, 7.1) contributes its first two channels only. |
 | FR-5.4.4 | The mixer MUST render 5 ms chunks (240 frames) on its own thread and push them into one ring per output. |
-| FR-5.4.5 | The mixer MUST NOT busy-poll: with no voices and no loop it parks until a producer wakes it. |
+| FR-5.4.5 | The mixer MUST NOT busy-poll: with no voices and no loop it parks on a wake channel and re-checks at most once per 50 ms (≤20 wakeups/s idle). |
 | FR-5.4.6 | Starting a sound MUST be independent of decoding: a disk-backed sound decodes off the UI thread. |
 | FR-5.4.7 | Active sounds MUST expose progress in `0..=1` for the card progress line once their total duration is known; while it is unknown (a streamed sound's first trigger) no progress line MUST be drawn. |
 | FR-5.4.8 | "Stop all" MUST fade out every voice and MUST be available from the tray menu. |
@@ -141,14 +142,14 @@ specification:**
 | ID | Requirement |
 | --- | --- |
 | FR-5.5.1 | There MUST be exactly two slots, `Monitor` and `Cable`, each with its own device. |
-| FR-5.5.2 | Selecting the same device for both slots MUST be allowed and MUST be reported in the activity log once. |
+| FR-5.5.2 | The two slots MUST NOT share a device. Selecting a device that the other slot already uses MUST be refused: that slot keeps the device it already had, the stored settings MUST NOT change, and the activity log MUST name the conflict and say what the slot kept. A config that still holds the same id in both slots MUST be resolved at load by keeping Monitor and closing Cable, with a warning. |
 | FR-5.5.3 | Each slot MUST have a linear volume in `0..=1`; an optional link makes the sliders move together. |
 | FR-5.5.4 | A master gain in `0..=+12 dB` MUST apply to both mixes after the loop is summed in. The sidebar label **Gain** means master gain for both outputs. The short label is intentional. |
 | FR-5.5.5 | Sound effects MUST go to both slots equally; only the loop is routed per slot. |
 | FR-5.5.6 | Peak metering MUST be measured where the device consumes samples, so it reflects what is heard. |
 | FR-5.5.7 | A slot whose device disappears MUST stop consuming, MUST report the failure, and MUST be restartable without restarting the app. While the configured device is absent the slot MUST play on a substitute — the Windows default, else the first device (the Cable prefers a `cable`/`virtual` device, and never the Monitor's) — and MUST say so in the log; a substitution made while the app is running MUST keep the configured endpoint, so the device is used again when it is re-plugged and the devices are refreshed. |
 | FR-5.5.8 | The activity log MUST report a failed output or a substitute route. The log MUST name the device that is actually playing when it substitutes for the configured one. Settings MUST NOT show a device status group. |
-| FR-5.5.9 | Choosing **None (silent)** for a slot MUST close that slot's render thread, so it is silent at once and still silent after a relaunch; the choice MUST be stored (the label as the slot's device name, with an empty id) rather than re-resolved to a device. The substitute rule (FR-5.5.7) MUST only apply to a *configured* device that is gone, never to a slot the user silenced. |
+| FR-5.5.9 | Choosing **None (silent)** for a slot MUST close that slot's render thread, so it is silent at once and still silent after a relaunch; the choice MUST be stored (the label as the slot's device name, with an absent — `null` — id) rather than re-resolved to a device. The substitute rule (FR-5.5.7) MUST only apply to a *configured* device that is gone, never to a slot the user silenced. |
 | FR-5.5.10 | Right-clicking the master gain slider MUST reset it to `0.0 dB` without starting a drag or changing the output levels in any other way. |
 
 ### 5.6 Looping track
@@ -159,7 +160,7 @@ specification:**
 | FR-5.6.2 | It MUST have its own linear volume in `0..=1`, independent of the slot volumes. |
 | FR-5.6.3 | Routing MUST be independent per slot (`loop_on_monitor`, `loop_on_cable`); both off is a valid state. |
 | FR-5.6.4 | The mixer MUST keep consuming the stream while both routes are off, so re-enabling is seamless. |
-| FR-5.6.5 | State MUST be one of `Idle`, `Playing`, `Error(message)`; the loop card and Settings MUST show the same state and wording. |
+| FR-5.6.5 | State MUST be one of `Idle`, `Playing`, `Error(message)`; the loop card and Settings MUST show the same state and wording. Stopping the loop joins its decoder, so a stop can wait for one in-flight file read on a slow or dead share. |
 | FR-5.6.6 | A missing, corrupt or unreadable file MUST surface as `Error` in the UI and MUST NOT keep the mixer awake. |
 | FR-5.6.7 | Enabling the loop MUST NOT auto-start playback; the card appears and waits for Play. |
 
@@ -177,7 +178,8 @@ specification:**
 | FR-5.7.8 | Hotkeys are best-effort: elevated foreground windows and some anti-cheat/AV tools can block a low-level hook. This MUST be documented, not hidden. |
 | FR-5.7.9 | An optional global stop-all hotkey MUST be off by default, be set from Settings → Playback → Hotkeys through the shared capture dialog (blocked chords and conflicts apply as FR-5.7.5/5.7.11), pass the key through, and work while hidden. The sidebar MUST show a **Stop all** button while the feature is enabled; it MUST NOT set the key. |
 | FR-5.7.10 | Bare keys without a modifier are allowed; pass-through means the keystroke still reaches the focused application. |
-| FR-5.7.11 | A blocklist of chords MUST never be bindable: the Windows editing set (`Ctrl+C/V/X/A/Z/Y`), the board's own shortcuts (`Ctrl+O/F/L/,,/Q`, `Delete`, `Space`, `F2`) and `Alt+F4`. The capture dialog MUST refuse one with exactly `<chord> is a system shortcut and can't be used` and save nothing. A blocked chord that reaches the config by hand MUST be unbound at load (sound or stop-all) with the sound kept and a warning logged. |
+| FR-5.7.11 | A blocklist of chords MUST never be bindable: the Windows editing set (`Ctrl+C/V/X/A/Z/Y`), the board's own shortcuts (`Ctrl+O/F/L/,,/Q`, `Delete`, `Space`, `F2`) and `Alt+F4`. The capture dialog MUST refuse one with exactly `<chord> is a system shortcut and can't be used` and save nothing. A blocked chord that reaches the config by hand MUST be unbound at load (sound or stop-all) with the sound kept and a warning logged. The list is exact: `Esc` cannot be captured (it cancels the dialog) but is not blocked, and `Ctrl+Tab`/`Ctrl+Shift+Tab` stay bindable even when tab cycling is on — both actions then fire. |
+| FR-5.7.12 | Injected keystrokes (`SendInput`, macro software, a Stream Deck, some game overlays) MUST be treated like physical ones: the hook does not filter on `LLKHF_INJECTED`, so a macro that presses a bound chord triggers the sound. This is deliberate — macro pads are a primary use case. |
 
 ### 5.8 Window and tray
 
@@ -198,7 +200,7 @@ specification:**
 | --- | --- |
 | FR-5.9.1 | Settings MUST replace the board in the same window and MUST have four tabs: Playback, Appearance, Window and General. General MUST be pinned at the bottom of the rail. |
 | FR-5.9.2 | Controls that belong to the board (devices, output volumes, link, master gain, RAM summary) MUST NOT be duplicated in Settings. Settings MAY show the same state as read-only status. |
-| FR-5.9.3 | Playback MUST have three sections: **Looping** (loop on/off, loop file, Monitor/Cable routing — one section), **Memory** (RAM preloading, RAM-state visibility, RAM budget) and **Hotkeys** (stop-all on/off plus its key row). |
+| FR-5.9.3 | Playback MUST have three sections: **Looping** (loop on/off, loop file, Monitor/Cable routing — one section), **Memory** (the RAM-preload switch, RAM-state visibility, RAM budget) and **Hotkeys** (stop-all on/off plus its key row). The RAM-preload switch edits the stored default (`preload_hotkey_sounds`) and applies it to every RAM-eligible sound in the active library; it shows a partly-on state when the per-sound choices disagree, and it MUST stay usable when the active library has no eligible sounds (it then edits the default alone). |
 | FR-5.9.4 | Appearance MUST have two sections: **Theme** (theme picker, reload) and **Animation** (motion). |
 | FR-5.9.5 | Window MUST have three sections: **System tray** (minimize to tray), **Sidebar** (master-gain visibility) and **Tab navigation** (`Ctrl+Tab` cycling). |
 | FR-5.9.6 | General MUST have **Configuration** (config folder, export, import), **Reset** (reset all settings, confirmed, near the bottom), **About** (name, version, licence, accessibility note) and **Support** (project links, author credit). |
@@ -208,8 +210,8 @@ specification:**
 | FR-5.9.10 | General → Configuration MUST offer **Export configuration**: one version-stamped JSON bundle of settings and libraries, written atomically. Audio files MUST NOT be copied into it; paths stay references. |
 | FR-5.9.11 | Import MUST validate the bundle's kind and version, report a corrupt, foreign or newer file as a status error, and replace settings and libraries only after the user confirms a dialog stating how many sounds and libraries will be replaced. Cancel MUST change nothing. |
 | FR-5.9.12 | **Reset all settings** MUST be the only reset. It lives in General → Reset, behind a confirmation, and restores every settings field. There MUST be no per-page reset. A reset MUST NOT touch libraries, sounds or audio files. |
-| FR-5.9.13 | Every row MUST use one geometry: the label starts at the row's left edge, the control ends flush with the row's right edge, both are vertically centred in the 28 px row, and a detail line under a row starts at the label origin. Changing one geometry constant MUST reflow every page. |
-| FR-5.9.14 | On a wide window Settings MUST show two columns: the editable main column and a read-only info/status column (Playback: cache; General: About and Support). Below the breakpoint the info panels MUST stack under the main column rather than disappear. |
+| FR-5.9.13 | Every row MUST use one geometry: the label starts at the row's left edge, the control ends flush with the row's right edge, both are vertically centred in the 28 px row, and a detail line under a row starts at the label origin. A stacked row (below the breakpoint) keeps the label origin and control edge but is two blocks tall. Changing one geometry constant MUST reflow every page. |
+| FR-5.9.14 | On a wide window Playback and General MUST show two columns: the editable main column and a read-only info/status column (Playback: cache; General: About and Support). Appearance and Window are single-column. Below the breakpoint the info panels MUST stack under the main column rather than disappear. |
 | FR-5.9.15 | Explanations MUST be shown on demand (tooltip or info icon). A page MUST NOT carry an introductory paragraph, a description of an obvious control, or a repeated note; warnings, device errors and confirmation messages stay visible. |
 
 ### 5.10 Themes and appearance
@@ -223,7 +225,7 @@ specification:**
 | FR-5.10.5 | Palette colours MUST come from tokens. No hardcoded colours outside the theme module, except the documented `Color32::WHITE` on the active layout segment. |
 | FR-5.10.6 | Motion MUST honour both the user setting and the OS animation preference. |
 | FR-5.10.7 | Theme reload MUST NOT accumulate font atlases. |
-| FR-5.10.8 | Reload MUST re-resolve the active theme, so an edited colour repaints without reselecting it. A stored id whose file was renamed or deleted MUST fall back to Graphite with a warning naming the id and the available ids, and the stored id MUST be corrected to `graphite`. |
+| FR-5.10.8 | Reload MUST re-resolve the active theme, so an edited colour repaints without reselecting it. A stored id whose file was renamed or deleted MUST fall back to the built-in Graphite palette — not to a `Graphite.json` in the folder, because that file may be the very thing that just vanished — with a warning naming the id and the available ids, and the stored id MUST be corrected to `graphite`. |
 | FR-5.10.9 | The theme list MUST label an entry by its display name only — no file name or id in the label. The display name is therefore what tells two themes apart (FR-5.10.2). |
 | FR-5.10.10 | A pre-0.6 `<id>.md` theme MUST be converted once on load: `<id>.json` is written from the old parser's result, the Markdown file is renamed `<id>.md.migrated` (never deleted), and each conversion is reported in one log line. When both `<id>.json` and `<id>.md` exist the JSON wins and is not overwritten. |
 
@@ -245,9 +247,9 @@ specification:**
 | --- | --- |
 | FR-5.12.1 | `--diag [file]` opens the devices, decodes and plays a file, writes device/event/progress data to stdout, and exits. In a release build there is no console window, so that output is only visible when stdout is redirected to a file or when running a debug build. |
 | FR-5.12.2 | `--stats` MUST append one line every 5 s to `%TEMP%\sounddeck-stats.log`: fps, frame time, repaint interval, hidden flag, mixer wakeups, ring underruns, voices, loop state. |
-| FR-5.12.3 | `--settings` MUST open the app on the Settings screen. |
+| FR-5.12.3 | `--settings` MUST open a **first** launch on the Settings screen. A second launch while an instance is running brings that instance back (ENV-5) and does not forward the flag. |
 | FR-5.12.4 | The activity log MUST record load failures, device errors, save problems and hotkey conflicts. |
-| FR-5.12.5 | A panic MUST write a line to `crash.log` next to the executable before the process aborts. |
+| FR-5.12.5 | A panic MUST write a line to `crash.log` next to the executable before the process aborts. If the app folder is not writable it falls back to `%TEMP%\sounddeck-crash.log`, and the file restarts (is truncated) past 64 KiB. |
 
 ## 6. Data formats
 
@@ -260,11 +262,11 @@ specification:**
 | `theme` | string | `"graphite"` | Theme id |
 | `layout` | `grid` \| `list` | `grid` | Board layout |
 | `monitor_device` / `cable_device` | string? | null | WASAPI endpoint ids |
-| `monitor_name` / `cable_name` | string? | null | Friendly names, used to re-resolve; `None (silent)` with an empty id is the stored silence choice (FR-5.5.9) |
+| `monitor_name` / `cable_name` | string? | null | Friendly names, used to re-resolve; `None (silent)` with a `null` id is the stored silence choice (FR-5.5.9) |
 | `monitor_volume` / `cable_volume` | f32 | 1.0 | `0..=1` |
 | `master_gain_db` | f32 | 0.0 | `0..=12` |
 | `link_volumes` | bool | true | Sliders move together |
-| `preload_hotkey_sounds` | bool | true | Default for new hotkey sounds |
+| `preload_hotkey_sounds` | bool | true | Default for sounds whose `ram` is `null`; the Memory switch also applies it to every eligible sound (FR-5.9.3) |
 | `ram_budget_mb` | u32 | 32 | RAM budget in MB for decoded audio, clamped `16..=512` (FR-5.3.11) |
 | `loop_enabled` | bool | false | Shows the loop card |
 | `loop_path` | string? | null | Same path rules as sounds |
@@ -277,7 +279,6 @@ specification:**
 | `cycle_tabs_ctrl_tab` | bool | false | Cycle libraries with `Ctrl+Tab` / `Ctrl+Shift+Tab` (off: the chords pass through untouched) |
 | `stop_all_hotkey_enabled` | bool | false | Enables the stop-all hotkey and its sidebar button |
 | `stop_all_hotkey` | string? | null | Label form, e.g. `"Ctrl+Alt+S"` |
-| `window_size` | `[f32;2]`? | null | Ignored on read (old field) |
 
 ### 6.2 `config/libraries.json`
 
@@ -339,10 +340,10 @@ relative; anything outside is absolute.
 - `app` MUST be `sounddeck` and `bundle` MUST be 1..=current; a higher number is refused
   as "from a newer version".
 - Paths are references, relative inside the app folder, so a folder that moved together
-  re-resolves on import. A relative path whose components climb out of the app folder
-  (`..`) MUST be refused on import; an absolute path is accepted, since audio outside the
-  app folder is referenced and never copied. Audio files are never copied into the bundle
-  or out of it.
+  re-resolves on import. Any relative path — a sound's or the loop's — whose components
+  climb out of the app folder (`..`) MUST be refused on import; an absolute path is
+  accepted, since audio outside the app folder is referenced and never copied. Audio
+  files are never copied into the bundle or out of it.
 
 ## 7. UI specification
 
@@ -382,7 +383,7 @@ breakpoint, so the main column can never be too narrow for its own rows.
 | UI-1 | Modals use `egui::Modal` with a transparent backdrop: the board stays visible, input behind is blocked, and nothing is dimmed. |
 | UI-2 | All close buttons are the same control: dark X, red fill and red X on hover. |
 | UI-3 | Cards and rows share the same chrome: name, hotkey pill, RAM chip, missing state, volume bar, progress line, context menu. |
-| UI-4 | Volume uses one logarithmic curve everywhere; the bar fill and percentage are derived from the same value. The bar has no icon, and it consumes the scroll wheel on every frame the pointer is over it, so the page never scrolls while a value is being adjusted. |
+| UI-4 | Volume uses one logarithmic curve everywhere; the bar fill and percentage are derived from the same value. The bar has no icon, and it consumes the scroll wheel while the pointer is over it, so the page does not scroll while a value is being wheeled. While the bar is being dragged the wheel falls through (the drag owns the value). |
 | UI-5 | Drop target highlights only while a drag is over the window. Library tabs are drop targets too: the tab under the pointer tints, and dropping a card there moves the sound to that library (the same move as the context menu, and a drop on the sound's own library is a no-op) without changing the active library. |
 | UI-6 | Status messages are terse and never stack duplicates for the same event: a repeated message refreshes the newest entry instead of adding another, and the log keeps the last 200 entries. |
 | UI-7 | Modals centre on the content area currently shown (board or Settings), not on the window, so a modal opened from Settings is not offset toward the sidebar. |
@@ -399,17 +400,20 @@ breakpoint, so the main column can never be too narrow for its own rows.
 | `Ctrl+,` | Settings |
 | `Ctrl+Z` | Undo removal |
 | `Ctrl+Q` | Quit |
-| `Esc` | Close popup → leave Settings → clear search → stop playback |
+| `Esc` | Close popup → leave Settings → cancel a live drag → clear search → clear the selection → stop playback |
 | `Delete` | Remove selected |
-| `Space` | Play selected |
-| `F2` | Rename selected |
+| `Space` | Play the focused sound (a multi-selection stays selected) |
+| `F2` | Rename selected (exactly one) |
 | `Ctrl+Tab` | Next library (opt-in: Settings → Window, `cycle_tabs_ctrl_tab`, default off) |
 | `Ctrl+Shift+Tab` | Previous library (same opt-in; both wrap around) |
 
-`Ctrl+Tab` and `Ctrl+Shift+Tab` are ignored while a text field has focus or a modal is
-open. While the setting is off the chords are never consumed, so they keep whatever
-meaning the focused application gives them. A press MUST NOT leave widget focus behind:
-consecutive presses cycle without an intervening click.
+While a modal is open every chord in this table stands down (the modal handles its own
+keys), so `Ctrl+Q` and `Ctrl+,` do nothing then. Outside modals, a focused text field
+suppresses the board shortcuts while quit and Settings stay live. `Ctrl+Tab` and
+`Ctrl+Shift+Tab` are ignored while a text field has focus or a modal is open. While the
+cycling setting is off the chords are never consumed, so they keep whatever meaning the
+focused application gives them. A press MUST NOT leave widget focus behind: consecutive
+presses cycle without an intervening click.
 
 ## 8. Non-functional requirements
 
@@ -437,9 +441,11 @@ Rules that enforce them:
 
 - No unconditional `request_repaint()`; frames are requested only by events and by
   `repaint_interval()`.
-- No painting, meter smoothing or tooltip work while hidden.
+- No painting or meter smoothing while hidden. The tray tooltip (refreshed at most every
+  3 s) is the only periodic UI work in that state.
 - No per-frame filesystem calls or window enumeration.
-- Nothing MAY call `timeBeginPeriod` beyond process scope.
+- The process-wide timer API MAY be raised to 1 ms; since Windows 10 2004 that setting
+  only affects this process. On older builds it would affect the whole system.
 
 ### 8.2 Memory
 
@@ -450,15 +456,15 @@ Rules that enforce them:
 | NFR-8.2.3 | 40 MB is an aspiration. It is not reachable with eframe/glow and requires a different UI stack (§13). |
 | NFR-8.2.4 | RAM-preloaded sounds count against the budget; the loop never does (streamed). |
 | NFR-8.2.5 | No decoded buffer may be held after a sound is no longer retained. |
-| NFR-8.2.6 | Retained decoded audio ≤ the RAM budget (default 32 MB) and ≤ 16 sounds; the process refuses work that would cross its commit ceiling. The ceiling scales with the budget, so the budget binds first. Measured after hardening. |
+| NFR-8.2.6 | Retained decoded audio ≤ the RAM budget (default 32 MB) and ≤ 16 sounds; the process refuses work that would cross its commit ceiling. The ceiling scales with the budget, so the budget binds first. A budget cut trims the cache at once but never evicts a sounding voice, so the cache may stay over budget until the next admission (FR-5.3.11). The working-set target (NFR-8.2.1) and the commit ceiling are different measurements: commit runs roughly 12 MB above the working set. Measured after hardening. |
 | NFR-8.2.7 | The loop is excluded from these caps: it is streamed, not retained. |
-| NFR-8.2.8 | One-shot playback is also excluded: streamed voices hold one bounded channel (130 KB) regardless of file length. No playback path decodes a whole file into RAM. |
+| NFR-8.2.8 | One-shot playback is also excluded: a streamed voice holds one bounded channel of 8 × 1024 frames of stereo `f32` (65,536 bytes, ~171 ms) regardless of file length. No playback path decodes a whole file into RAM. |
 
 ### 8.3 Responsiveness and robustness
 
 | ID | Requirement |
 | --- | --- |
-| NFR-8.3.1 | The UI MUST NOT block on decoding, loop open or device enumeration. |
+| NFR-8.3.1 | A decode MUST NOT run on the UI thread. Known synchronous gaps, each recorded in `plan.md`: device enumeration (`Refresh devices`), the OS file dialogs, a loop stop joining its decoder (FR-5.6.5), and the container open/probe at the start of a streamed trigger (a few ms on a local disk, an OS I/O timeout on a dead share). |
 | NFR-8.3.2 | Device and loop restarts MUST be bounded; a stopped worker MUST NOT leave a handle that looks alive. |
 | NFR-8.3.3 | User data (paths, names, hotkeys, themes) MUST NOT be able to panic the app. |
 | NFR-8.3.4 | Corrupt config MUST degrade to defaults with the original preserved. |
@@ -469,7 +475,7 @@ Rules that enforce them:
 | ID | Requirement |
 | --- | --- |
 | NFR-8.4.1 | No network traffic, no telemetry, no crash upload. |
-| NFR-8.4.2 | External actions are limited to: open the config folder, open a file dialog, open an `http(s)` link. |
+| NFR-8.4.2 | External actions are limited to: open the config folder, show a file in Explorer (FR-5.3.19), open a file dialog, write a user-chosen export file (FR-5.9.10), and open an `http(s)` link. Nothing else touches the shell or the filesystem outside `config/`. |
 | NFR-8.4.3 | URLs MUST be validated as `http(s)` before being handed to the shell. |
 | NFR-8.4.4 | No credentials, tokens or personal data are stored anywhere. |
 
@@ -478,10 +484,10 @@ Rules that enforce them:
 | ID | Requirement |
 | --- | --- |
 | NFR-8.5.1 | `cargo fmt --check` MUST pass. |
-| NFR-8.5.2 | `cargo test` MUST pass; pure logic (paths, normalisation, migration, volume curve, hotkey table, ring/wake behaviour) MUST be covered. |
+| NFR-8.5.2 | `cargo clippy --all-targets -- -D warnings` and `cargo test` MUST pass; pure logic (paths, normalisation, migration, volume curve, hotkey table, ring/wake behaviour) MUST be covered. |
 | NFR-8.5.3 | Every module carries a `//!` header stating its responsibility. |
 | NFR-8.5.4 | `ARCHITECTURE.md` MUST be updated with any change to threads, storage or the frame loop. |
-| NFR-8.5.5 | 246 tests as of 0.6.0. |
+| NFR-8.5.5 | The suite covers policy, storage, migration, themes, the pure geometry helpers and the hotkey rules; the count is whatever `cargo test` reports and is not restated here. |
 
 ### 8.6 Accessibility
 
@@ -507,7 +513,7 @@ Rules that enforce them:
 | Keyboard hook blocked | Log entry; app remains usable with the board and tray menu. |
 | Hotkey conflict | The capture dialog refuses the combination and names its owner; a conflict found on load, tab switch or stop-all change unbinds the losing sound (hotkey cleared, RAM off) and logs it. |
 | Blocked chord | Capture refuses it with `<chord> is a system shortcut and can't be used` and saves nothing; one found in the config is unbound at load (sound or stop-all), the sound is kept, and a warning is logged (FR-5.7.11). |
-| RAM preload refused | The sound streams from disk and the log says so once per verdict: `"<name>" is too big; Streaming from disk` for the size caps (per-sound bytes, the RAM budget, the process ceiling), `"<name>" is too long; Streaming from disk` when the sound cannot fit the per-sound bound, `"<name>" has no audio` for an empty decode. Nothing is evicted for a refusal the cache cannot pay for (FR-5.3.11). |
+| RAM preload refused | The sound streams from disk and the log says so once per verdict: `"<name>" is too big; Streaming from disk` for the size caps (per-sound bytes, the RAM budget, the process ceiling), `"<name>" is too long; Streaming from disk` when the sound cannot fit the per-sound bound, `"<name>" streams from disk: the 16 sound preload limit is reached` when the count cap binds, and `"<name>" streams from disk: the process memory usage could not be read` when the ceiling cannot be measured. Nothing is evicted for a refusal the cache cannot pay for (FR-5.3.11). An empty decode is a load failure, not a refusal: the card shows the error and the sound stays registered. |
 | Theme id missing | Graphite is used, a warning names the missing id and the available ones, and the stored id is corrected to `graphite` (FR-5.10.8). |
 
 ## 10. Non-goals
@@ -525,7 +531,7 @@ Rules that enforce them:
 
 A release is acceptable when all of the following hold.
 
-1. `cargo test` is green and `cargo fmt --check` is clean.
+1. `cargo test` is green, `cargo fmt --check` is clean and `cargo clippy --all-targets -- -D warnings` is clean.
 2. Fresh folder, no config: the app opens on the board with one `Main` library.
 3. Add, rename, delete, undo, search, drag between libraries all behave per §5.3.
 4. Both outputs play the same sound; per-slot volume and link work; master gain is audible.
@@ -559,7 +565,9 @@ A release is acceptable when all of the following hold.
   enough to promise backwards compatibility.
 - Releases are tagged `vMAJOR.MINOR.PATCH`.
 - Config files carry their own `version` field; readers MUST accept older versions and
-  write the current one.
+  write the current one. A file from a **newer** build is read, unknown fields are dropped
+  (FR-5.11.4) and the next save writes the current version — running an older build after
+  a newer one is therefore lossy. A bundle from a newer build is refused instead (FR-5.9.11).
 
 ## 13. Open questions
 

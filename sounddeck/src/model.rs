@@ -42,6 +42,10 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// Store paths inside the app folder as relative, so the whole folder can be moved.
+///
+/// Only while the file still resolves: `canonicalize` fails on a missing file, so
+/// the absolute form is returned then. A save while the file is missing therefore
+/// rewrites the stored path as absolute (plan.md).
 pub fn portable_path(path: &Path) -> String {
     let base = app_dir();
     if let (Ok(base), Ok(full)) = (base.canonicalize(), path.canonicalize()) {

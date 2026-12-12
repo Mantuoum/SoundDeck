@@ -387,8 +387,8 @@ fn render_loop(
 
             let wait = WaitForSingleObject(event, 50);
             if wait == WAIT_TIMEOUT {
-                // A live device signals the event continuously. Forty silent
-                // timeouts (~2 s) mean the endpoint is gone, not slow.
+                // A live device signals the event continuously. 41 silent
+                // timeouts (~2.05 s) mean the endpoint is gone, not slow.
                 timeouts += 1;
                 if timeouts > 40 {
                     result = Err("Audio device stopped responding".into());
@@ -430,30 +430,27 @@ fn render_loop(
 
             let available = source.len() / 2;
             stereo[..frames * 2].fill(0.0);
-            if available == 0 {
-                // Idle: the buffer is already silence, so skip the per-frame
-                // resampling loop (it runs ~200x/second across the two outputs).
-                position += step * frames as f64;
-            } else {
-                for frame in 0..frames {
-                    let index = position as usize;
-                    let frac = (position - index as f64) as f32;
-                    let (left, right) = if index + 1 < available {
-                        let a = index * 2;
-                        let b = a + 2;
-                        (
-                            source[a] + (source[b] - source[a]) * frac,
-                            source[a + 1] + (source[b + 1] - source[a + 1]) * frac,
-                        )
-                    } else if index < available {
-                        (source[index * 2], source[index * 2 + 1])
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    stereo[frame * 2] = left;
-                    stereo[frame * 2 + 1] = right;
-                    position += step;
-                }
+            // The fill loop above always leaves at least four frames (silence
+            // when the ring was empty), so every index either interpolates or
+            // falls into the zero branch.
+            for frame in 0..frames {
+                let index = position as usize;
+                let frac = (position - index as f64) as f32;
+                let (left, right) = if index + 1 < available {
+                    let a = index * 2;
+                    let b = a + 2;
+                    (
+                        source[a] + (source[b] - source[a]) * frac,
+                        source[a + 1] + (source[b + 1] - source[a + 1]) * frac,
+                    )
+                } else if index < available {
+                    (source[index * 2], source[index * 2 + 1])
+                } else {
+                    (0.0, 0.0)
+                };
+                stereo[frame * 2] = left;
+                stereo[frame * 2 + 1] = right;
+                position += step;
             }
 
             let consumed = (position as usize).saturating_sub(2);

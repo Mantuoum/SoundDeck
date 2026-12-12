@@ -109,7 +109,7 @@ Write-Step 'Staging package contents'
 Copy-Item -LiteralPath $binary -Destination (Join-Path $packageDir 'SoundDeck.exe')
 Copy-Item -LiteralPath (Join-Path $crateDir 'README.md') -Destination (Join-Path $packageDir 'README.md')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $packageDir 'LICENSE')
-# The font ships inside the binary under the SIL Open Font License; the licence
+# The font ships inside the binary under the Fontshare ITF Free Font License (FFL); the licence
 # text has to travel with it.
 Copy-Item -LiteralPath (Join-Path $crateDir 'assets\Satoshi-FFL.txt') -Destination (Join-Path $packageDir 'Satoshi-FFL.txt')
 

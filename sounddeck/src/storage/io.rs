@@ -1,10 +1,15 @@
 //! File-level helpers for the portable config folder.
 //!
-//! Every JSON file is written atomically and keeps exactly one rolling backup:
+//! Config JSON files are written atomically and keep exactly one rolling backup:
 //! `name.json` -> `name.json.bak`, with `name.json.tmp` transient. A failed read
 //! moves the bad file aside as `name.json.corrupt`, then tries `.tmp`, `.bak`
 //! and finally caller defaults. A taken snapshot name gets a numbered suffix
 //! (`name.json.corrupt.2`, …) so an earlier snapshot is never overwritten.
+//!
+//! The guarantee is against a reader seeing a half-written file and against a
+//! crash between the temp write and the rename — not against a power cut, because
+//! nothing here calls `sync_all` (see `plan.md`). A user-chosen export uses
+//! `write_text_atomic`, which keeps the atomic commit but no `.bak`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -171,9 +176,9 @@ pub fn write_text_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
 /// target briefly.
 ///
 /// The live file is never written in place: a copy that dies midway (disk full,
-/// AV, power cut) leaves it truncated, and the next save would rotate that
-/// partial file into the only backup. The fallback copies to a second temp and
-/// renames that in, which is atomic even while the target is locked.
+/// AV, a crash) leaves it truncated, and the next save would rotate that partial
+/// file into the only backup. The fallback copies to a second temp and renames
+/// that in; it is a retry of the same commit, not a lock guarantee.
 fn commit_tmp(path: &Path, tmp: &Path) -> anyhow::Result<()> {
     let first = match fs::rename(tmp, path) {
         Ok(()) => return Ok(()),

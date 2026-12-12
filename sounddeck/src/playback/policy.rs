@@ -59,11 +59,13 @@ pub const DURATION_TOLERANCE: f32 = 1.05;
 /// under heavy UI. 96 MiB keeps the valve from binding before the cache does.
 pub const PROCESS_BASELINE_ALLOWANCE: usize = 96 * MIB;
 
-/// Hard ceiling for the whole process, measured as private commit charge.
+/// Floor of the derived commit ceiling, measured as private commit charge.
 ///
-/// Windows does not expose "private working set" cheaply, so the valve uses
-/// commit (`PrivateUsage`), which runs ~12 MB above the working-set number the
-/// product promise quotes.
+/// The real ceiling is `max(this, budget + PROCESS_BASELINE_ALLOWANCE)`, and
+/// admission compares against it *minus* [`PROCESS_HEADROOM`]. Windows does not
+/// expose "private working set" cheaply, so the valve uses commit
+/// (`PrivateUsage`), which runs ~12 MB above the working-set number the product
+/// promise quotes.
 pub const PROCESS_CEILING: usize = 125 * MIB;
 pub const PROCESS_HEADROOM: usize = 4 * MIB;
 
@@ -148,7 +150,7 @@ pub enum Refusal {
     ByteCap,
     /// The process commit could not be queried, so growth fails closed.
     ProcessUnreadable,
-    /// Admitting it would cross [`PROCESS_CEILING`].
+    /// Admitting it would cross the derived process commit ceiling.
     ProcessCeiling,
 }
 

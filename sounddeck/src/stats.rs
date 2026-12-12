@@ -41,8 +41,8 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Starts the five-second reporter. Returns the log path so the caller can
-/// tell the user where the numbers land.
+/// Starts the five-second reporter and returns the log path. The caller drops it
+/// today; surfacing it in the activity log is a `plan.md` item.
 pub fn start_reporter() -> std::path::PathBuf {
     ENABLED.store(true, Ordering::Relaxed);
     let path = std::env::temp_dir().join("sounddeck-stats.log");
