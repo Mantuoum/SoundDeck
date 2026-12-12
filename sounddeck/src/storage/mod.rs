@@ -37,6 +37,9 @@ pub struct Settings {
     pub master_gain_db: f32,
     pub link_volumes: bool,
     pub preload_hotkey_sounds: bool,
+    /// Fire hotkeys while SoundDeck itself is focused. Off by default so a chord
+    /// typed into search or rename cannot trigger a bin.
+    pub hotkeys_while_focused: bool,
     /// RAM budget in MB for decoded, resident audio (Settings → Playback → Memory).
     pub ram_budget_mb: u32,
     /// Shows the loop player in the sidebar. Does not auto-start playback.
@@ -81,6 +84,7 @@ impl Default for Settings {
             master_gain_db: 0.0,
             link_volumes: true,
             preload_hotkey_sounds: true,
+            hotkeys_while_focused: false,
             ram_budget_mb: crate::model::RAM_BUDGET_DEFAULT_MB,
             loop_enabled: false,
             loop_path: None,
@@ -1392,6 +1396,7 @@ mod tests {
             master_gain_db: 3.0,
             link_volumes: false,
             preload_hotkey_sounds: false,
+            hotkeys_while_focused: true,
             ram_budget_mb: 64,
             loop_enabled: true,
             loop_path: Some("audio/rain.flac".into()),
@@ -1432,6 +1437,7 @@ mod tests {
     const SETTINGS_PAGE_FIELDS: &[&str] = &[
         "theme",
         "preload_hotkey_sounds",
+        "hotkeys_while_focused",
         "ram_budget_mb",
         "loop_enabled",
         "loop_path",

@@ -745,6 +745,7 @@ pub enum ServiceEvent {
 enum Command {
     SetBindings(Vec<(u64, Hotkey)>),
     SetStopAll(Option<Hotkey>),
+    SetFocusHotkeys(bool),
     UpdateTip(String),
     Shutdown,
 }
@@ -807,6 +808,13 @@ impl HotkeyService {
 
     pub fn set_stop_all(&self, hotkey: Option<Hotkey>) {
         let _ = self.tx.send(Command::SetStopAll(hotkey));
+        self.wake();
+    }
+
+    /// Whether a chord also fires while one of SoundDeck's own windows is
+    /// foreground. Off by default (typing in search/rename must not trigger).
+    pub fn set_focus_hotkeys(&self, allow: bool) {
+        let _ = self.tx.send(Command::SetFocusHotkeys(allow));
         self.wake();
     }
 
@@ -940,6 +948,8 @@ mod win {
     struct HookShared {
         bindings: Vec<(Hotkey, u64)>,
         stop_all: Option<Hotkey>,
+        /// Settings → Playback → Hotkeys: allow a chord while this app is focused.
+        allow_while_focused: bool,
         down: HeldKeys,
         hwnd: HWND,
     }
@@ -1033,6 +1043,7 @@ mod win {
             let hook = Rc::new(RefCell::new(HookShared {
                 bindings: Vec::new(),
                 stop_all: None,
+                allow_while_focused: false,
                 down: HeldKeys::new(),
                 hwnd: HWND::default(),
             }));
@@ -1146,6 +1157,9 @@ mod win {
                 Command::SetStopAll(hotkey) => {
                     state.hook.borrow_mut().stop_all = hotkey;
                 }
+                Command::SetFocusHotkeys(allow) => {
+                    state.hook.borrow_mut().allow_while_focused = allow;
+                }
                 Command::UpdateTip(tip) => {
                     state.tooltip = tip;
                     if state.tray_added {
@@ -1180,8 +1194,9 @@ mod win {
                             keys.push(vk);
                             // A chord typed into one of our own windows belongs to
                             // the field (search, rename, library name); it must not
-                            // also trigger a bin. The keystroke still passes through.
-                            if !own_window_is_foreground() {
+                            // also trigger a bin unless the user opted in. The
+                            // keystroke still passes through.
+                            if hook.allow_while_focused || !own_window_is_foreground() {
                                 // Modifiers come from the tracked keys, not a second
                                 // live poll that could disagree with them.
                                 let mods = Mods::from_keys(keys.as_slice());

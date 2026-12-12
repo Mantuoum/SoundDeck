@@ -469,8 +469,9 @@ full one), `Some(0..=1)` once the probe has reported the duration.
   keystroke. Auto-repeat is ignored per key press until key-up.
 - Before matching, the hook checks `own_window_is_foreground` (foreground window's PID
   against `GetCurrentProcessId`): a chord typed into SoundDeck's own search, rename or
-  library field is tracked but not dispatched, so the app never triggers itself. Pass-
-  through is unaffected.
+  library field is tracked but not dispatched, so the app never triggers itself. The
+  `SetFocusHotkeys` command (`hotkeys_while_focused`, Settings → Playback → Hotkeys →
+  **Trigger while focused**, default off) lifts that guard. Pass-through is unaffected.
 - Held keys live in a `HeldKeys` set, pruned against the OS key state on every event, so
   modifiers are derived from what is physically down and a missed key-up cannot wedge a
   hotkey.

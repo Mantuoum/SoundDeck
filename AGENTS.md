@@ -47,6 +47,8 @@ and popup backdrop guard, container card menu, truncation everywhere, scrollbar 
 hairline snapping, drop-outside cancel, hotkey foreground guard` · `2026-12-12 — bin
 drawer: the `N sounds` control (and chip / Edit bin…) opens an inline drawer under the
 card, sharing one `member_row`; the modal editor is gone and `Esc` closes the drawer` ·
+`2026-12-12 — UI polish: drawer/title/member/status labels left-aligned, wider card and
+drawer rhythm, capped device combo, `hotkeys_while_focused` setting` ·
 `Details live in git history.`
 
 ## 1. Repository layout
@@ -348,8 +350,10 @@ warning, the bin kept (FR-5.7.11). The blocklist is the exact set SPEC lists: `E
 only in the config is reported. Only the active library's bins are bound; switching tabs
 rebinds. Injected keystrokes (`SendInput`, macros, Stream Deck) are honoured like real
 ones — SPEC FR-5.7.12 says so. A chord pressed while one of SoundDeck's own windows is
-foreground is ignored (`own_window_is_foreground`), so typing in search or rename cannot
-trigger a bin; pass-through still delivers the key to the field. The hook is best-effort
+foreground is ignored (`own_window_is_foreground`) unless Settings → Playback → Hotkeys →
+**Trigger while focused** is on (`hotkeys_while_focused`, default off), so typing in
+search or rename cannot trigger a bin; pass-through still delivers the key to the field.
+The hook is best-effort
 against elevated windows/AV (FR-5.7.8 — documented, not hidden). Tray: double-click show/hide,
 right-click menu (Show/Hide, Stop all, Quit), tooltip updated every 3 s. The second
 launch's `SHOW_MSG` runs the same show path as a tray double-click, so it clears the
@@ -438,7 +442,8 @@ active library.
 **Settings** (immediate save, no Apply): four tabs — Playback (Looping: enable + file +
 Monitor/Cable routing; Memory: the RAM switch (stored default + bulk apply to the active
 library, partly-on when the chips disagree, never disabled) + Show RAM state + RAM budget;
-Hotkeys: stop-all switch + key row), Appearance (Theme + Reload, Animation), Window
+Hotkeys: stop-all switch + key row, Trigger while focused — `hotkeys_while_focused`,
+default off), Appearance (Theme + Reload, Animation), Window
 (System tray, Sidebar gain, `Ctrl+Tab` cycling — `cycle_tabs_ctrl_tab`, default off),
 General (Configuration: folder/export/import; Reset: **Reset all settings**, confirmed;
 About; Support). On a wide window **Playback and General** are a main column plus a

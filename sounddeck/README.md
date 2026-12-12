@@ -70,6 +70,8 @@ live in `config/` next to the executable.
 - **Stop-all hotkey** (off by default): enable it in Settings → Playback → Hotkeys and
   set the key there (the same capture dialog as a sound hotkey). The sidebar then shows a
   compact **Stop all** button; the key works while hidden and still reaches the focused app.
+  **Trigger while focused** (same section, off by default) also fires hotkeys while
+  SoundDeck's own window is active.
 - **Long sounds stream from disk**: anything that does not fit the preload budget
   streams with constant memory. No file is fully decoded just to be played once.
   The **RAM budget** slider in Settings → Playback → Memory sets how much decoded audio
@@ -163,7 +165,7 @@ panels move under the main column. **Appearance** and **Window** are single-colu
 
 - **Playback** — **Looping** (enable, choose the file, send it to Monitor and/or Cable),
   **Memory** (the RAM switch, show the RAM state, RAM budget) and
-  **Hotkeys** (stop-all switch plus the key row).
+  **Hotkeys** (stop-all switch plus the key row, and Trigger while focused).
 - **Appearance** — theme, reload themes, Animate the interface.
 - **Window** — minimize-to-tray, whether the sidebar shows the master gain, and
   **Cycle tabs with Ctrl+Tab** (off by default; hover the row for what it does).
@@ -280,9 +282,10 @@ rights. The hook **always passes the key through** to the focused app: `Shift+T`
 types `T` and plays the sound. Auto-repeat fires once per press.
 
 A chord pressed while SoundDeck itself is the focused window does **not** trigger a
-sound: the keystroke belongs to whatever you are typing in (search, rename, a library
-name). Click the board or switch to another app first. This is what keeps a bin bound to
-`T` from firing while you type "T".
+sound by default: the keystroke belongs to whatever you are typing in (search, rename,
+a library name). Turn on **Settings → Playback → Hotkeys → Trigger while focused** if
+you want hotkeys to fire there too. This is what keeps a bin bound to `T` from firing
+while you type "T".
 
 **Win chords can be bound, but Windows acts on them too.** They bind from the capture
 dialog like any other chord (the dialog reads the physical keyboard for them, because

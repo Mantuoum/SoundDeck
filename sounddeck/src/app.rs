@@ -34,9 +34,13 @@ use crate::ui::anim;
 use crate::ui::theme;
 use crate::ui::volume;
 
-const CARD_HEIGHT: f32 = 112.0;
+const CARD_HEIGHT: f32 = 120.0;
 const ROW_HEIGHT: f32 = 46.0;
 const SIDEBAR_WIDTH: f32 = 300.0;
+/// Inner padding of a grid card: one origin for the name, chip, pill and bars.
+const CARD_PAD: f32 = 14.0;
+/// Height of the card's bottom control row (hotkey pill / volume bar).
+const CARD_ROW_H: f32 = 26.0;
 /// Title-bar height. The window buttons are this tall so a hover has no gap.
 const TITLEBAR_HEIGHT: f32 = 38.0;
 /// Window-button width. The three are adjacent, so the hover fills the corner.
@@ -46,7 +50,9 @@ const WINDOW_BUTTON_W: f32 = 36.0;
 // `board_content_width`, so the RAM pill and the last column end on the same
 // pixel at any window width instead of each guessing its own right margin.
 /// Gap between grid columns, and between grid rows.
-const GRID_GAP: f32 = 10.0;
+const GRID_GAP: f32 = 12.0;
+/// Widest the bin drawer grows before it is centred under the row.
+const DRAWER_MAX_W: f32 = 1100.0;
 /// Column pitch: the width one card plus one gap wants before the grid adds a
 /// column.
 const GRID_COLUMN_PITCH: f32 = 238.0;
@@ -2312,6 +2318,8 @@ impl App {
             .collect();
         self.hotkeys.set_stop_all(self.stop_all_chord());
         self.hotkeys.set_bindings(bindings);
+        self.hotkeys
+            .set_focus_hotkeys(self.cfg.hotkeys_while_focused);
         if changed {
             self.mark_dirty();
         }
@@ -3339,7 +3347,7 @@ impl App {
             Vec2::new(ui.available_width(), content_height),
             Layout::top_down(Align::Min),
             |ui| {
-                ui.spacing_mut().interact_size.y = 26.0;
+                ui.spacing_mut().interact_size.y = 28.0;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -3648,7 +3656,9 @@ impl App {
         let mut chosen: Option<Option<String>> = None;
         let mut refresh = false;
 
-        let width = ui.available_width();
+        // The field does not need the whole sidebar: a fixed maximum keeps the
+        // arrow beside the name instead of across a wide empty band.
+        let width = (ui.available_width() - 20.0).clamp(160.0, 236.0);
         // `ComboBox::width` is a minimum, not a maximum: a long device name would
         // make the button wider than the panel and push every row below it past
         // the right edge. Truncate the button label to the space it has.
@@ -3658,7 +3668,7 @@ impl App {
             theme::ui_font(13.5),
             (width - 30.0).max(24.0),
         );
-        ComboBox::from_id_salt(("device", slot.index()))
+        let combo = ComboBox::from_id_salt(("device", slot.index()))
             .width(width)
             .truncate()
             .selected_text(RichText::new(selected_label).size(13.5))
@@ -3696,6 +3706,7 @@ impl App {
                     ui.close();
                 }
             });
+        combo.response.on_hover_text(selected_text);
 
         if let Some(choice) = chosen {
             self.set_device(slot, choice);
@@ -4107,9 +4118,17 @@ impl App {
                 + ui.spacing().button_padding.x * 2.0
                 + 4.0;
             let label_w = (ui.available_width() - button_w - ui.spacing().item_spacing.x).max(0.0);
-            ui.add_sized(
-                [label_w, 18.0],
-                egui::Label::new(RichText::new(text).size(12.5).color(kind.color())).truncate(),
+            // A full-size cell, left-aligned: `add_sized` centres its child,
+            // which floated the status message into the middle of the row.
+            ui.allocate_ui_with_layout(
+                Vec2::new(label_w, 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).size(12.5).color(kind.color()))
+                            .truncate(),
+                    );
+                },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if tiny_button(ui, "Activity log").clicked() {
@@ -5483,6 +5502,24 @@ impl App {
                     HotkeyRowAction::None => {}
                 }
             }
+            settings_divider(ui);
+            let mut while_focused = self.cfg.hotkeys_while_focused;
+            if settings_toggle_hinted(
+                ui,
+                Id::unique("settings_focus_hotkeys"),
+                "Trigger while focused",
+                &mut while_focused,
+                false,
+                true,
+                Some(
+                    "Fire a bin hotkey even while SoundDeck's own window is focused. \
+                     Off by default, so typing in search or rename cannot trigger a bin.",
+                ),
+            ) {
+                self.cfg.hotkeys_while_focused = while_focused;
+                self.hotkeys.set_focus_hotkeys(while_focused);
+                self.mark_dirty();
+            }
         });
     }
 
@@ -6285,16 +6322,23 @@ impl App {
                                 let label_w =
                                     (ui.available_width() - when_w - ui.spacing().item_spacing.x)
                                         .max(0.0);
-                                ui.add_sized(
-                                    [label_w, 18.0],
-                                    egui::Label::new(RichText::new(&entry.text).size(12.5).color(
-                                        if entry.kind == StatusKind::Error {
-                                            theme::red()
-                                        } else {
-                                            theme::text()
-                                        },
-                                    ))
-                                    .truncate(),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(label_w, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&entry.text).size(12.5).color(
+                                                    if entry.kind == StatusKind::Error {
+                                                        theme::red()
+                                                    } else {
+                                                        theme::text()
+                                                    },
+                                                ),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(RichText::new(when).size(10.0).color(theme::faint()));
@@ -7729,9 +7773,14 @@ fn settings_status_row(ui: &mut Ui, title: &str, status: &str, color: Color32) {
         |ui| {
             // Right-to-left: the text ends at the row edge, the dot before it.
             // Reserve the dot's cell so a 3-digit readout cannot push it out.
-            ui.add_sized(
-                [(SETTINGS_STATUS_W - 18.0).max(0.0), 16.0],
-                egui::Label::new(RichText::new(status).size(10.5).color(color)).truncate(),
+            ui.allocate_ui_with_layout(
+                Vec2::new((SETTINGS_STATUS_W - 18.0).max(0.0), 16.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(status).size(10.5).color(color)).truncate(),
+                    );
+                },
             );
             status_dot(ui, color);
         },
@@ -8266,33 +8315,46 @@ fn member_row(
     runtime: Option<&BinRuntime>,
     actions: &mut Vec<Action>,
 ) {
-    let row_height = 30.0;
+    let row_height = 34.0;
     let missing = is_missing(info);
     let armed = runtime.and_then(|runtime| runtime.armed) == Some(member.id);
+    // name | bar | gain | RAM | [next] | [Locate] | remove. The fixed controls
+    // take 278 px, so the name and the track share what is left instead of
+    // leaving a dead gap in the middle of a wide drawer.
+    const CONTROLS_W: f32 = 278.0;
+    let available = ui.available_width();
+    let name_width = (available - CONTROLS_W - 8.0 - 120.0).clamp(90.0, 320.0);
+    let bar_width = (available - name_width - CONTROLS_W - 8.0).clamp(120.0, 360.0);
     ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), row_height),
+        Vec2::new(available, row_height),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            // Reserve the fixed controls (bar, gain, RAM, remove) plus the
-            // optional "next"/Locate cells, so the name never pushes them out.
-            let name_width = (ui.available_width() - 424.0).max(70.0);
-            let name = ui.add_sized(
-                [name_width, row_height],
-                egui::Label::new(RichText::new(&member.name).size(12.5).color(if missing {
-                    theme::mix(theme::text(), theme::red(), 0.4)
-                } else {
-                    theme::text()
-                }))
-                .truncate()
-                .sense(Sense::click()),
-            );
+            let name = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(name_width, row_height),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&member.name).size(12.5).color(
+                                if missing {
+                                    theme::mix(theme::text(), theme::red(), 0.4)
+                                } else {
+                                    theme::text()
+                                },
+                            ))
+                            .truncate()
+                            .sense(Sense::click()),
+                        )
+                    },
+                )
+                .inner;
             if name.clicked() {
                 actions.push(Action::AuditionMember(member.id));
             }
             name.on_hover_text(format!("{}\nClick to audition", member.path_label));
 
-            let (bar, _) = ui.allocate_exact_size(Vec2::new(140.0, 20.0), Sense::hover());
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(bar_width, 22.0), Sense::hover());
             volume::bar(
                 ui,
                 bar,
@@ -8306,7 +8368,7 @@ fn member_row(
                 ui,
                 ui.scope_id().with(("drawer_gain", member.id)),
                 &format_gain_db(member.gain_db),
-                Vec2::new(64.0, 24.0),
+                Vec2::new(64.0, 26.0),
                 theme::muted(),
             )
             .on_hover_text("Set gain")
@@ -8325,7 +8387,7 @@ fn member_row(
                 ui,
                 ui.scope_id().with(("drawer_ram", member.id)),
                 ram_text,
-                Vec2::new(56.0, 24.0),
+                Vec2::new(56.0, 26.0),
                 ram_color,
             )
             .on_hover_text("Preload this file with the next pick")
@@ -8346,7 +8408,7 @@ fn member_row(
                     ui,
                     ui.scope_id().with(("drawer_locate", member.id)),
                     "Locate",
-                    Vec2::new(60.0, 24.0),
+                    Vec2::new(60.0, 26.0),
                     theme::amber(),
                 )
                 .clicked()
@@ -8358,7 +8420,7 @@ fn member_row(
                 ui,
                 ui.scope_id().with(("drawer_remove", member.id)),
                 "x",
-                Vec2::new(26.0, 24.0),
+                Vec2::new(26.0, 26.0),
                 theme::red(),
             )
             .on_hover_text("Remove from the board")
@@ -8387,38 +8449,44 @@ fn bin_drawer(
         .fill(theme::panel())
         .stroke(Stroke::new(1.0_f32, theme::border()))
         .corner_radius(theme::RADIUS_LG)
-        .inner_margin(Margin::symmetric(12, 10))
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let count = bin.members.len();
                 let buttons_w = 66.0 + 116.0 + 2.0 * ui.spacing().item_spacing.x + 8.0;
                 let title_w = (ui.available_width() - buttons_w).max(0.0);
-                ui.add_sized(
-                    [title_w, 26.0],
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "{} - {count} sound{}",
-                            bin.name,
-                            if count == 1 { "" } else { "s" }
-                        ))
-                        .font(theme::medium(15.0))
-                        .color(theme::text()),
-                    )
-                    .truncate(),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(title_w, 28.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} - {count} sound{}",
+                                    bin.name,
+                                    if count == 1 { "" } else { "s" }
+                                ))
+                                .font(theme::medium(15.0))
+                                .color(theme::text()),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ghost_button(ui, "Done", Vec2::new(66.0, 26.0)).clicked() {
+                    if ghost_button(ui, "Done", Vec2::new(66.0, 28.0)).clicked() {
                         actions.push(Action::ToggleBinDrawer(bin.id));
                     }
-                    if ghost_button(ui, "Add sounds...", Vec2::new(116.0, 26.0)).clicked() {
+                    if ghost_button(ui, "Add sounds...", Vec2::new(116.0, 28.0)).clicked() {
                         actions.push(Action::AddSoundsToBin(bin.id));
                     }
                 });
             });
-            section_line(ui);
             ui.add_space(2.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
+            section_line(ui);
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
             for member in &bin.members {
                 let info = infos.get(&member.id).cloned().unwrap_or_default();
                 member_row(ui, bin.id, member, &info, runtime, actions);
@@ -8486,7 +8554,14 @@ fn draw_grid(
                     .map(|&index| &bins[index])
                     .find(|bin| bin.id == open)
                 {
-                    drawer_rect = Some(bin_drawer(ui, bin, runtimes.get(&bin.id), infos, actions));
+                    let full = ui.available_width();
+                    let width = full.min(DRAWER_MAX_W);
+                    let pad = ((full - width) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        drawer_rect =
+                            Some(bin_drawer(ui, bin, runtimes.get(&bin.id), infos, actions));
+                    });
                 }
             }
             ui.add_space(spacing);
@@ -8970,16 +9045,16 @@ fn item_geometry(
         ItemLayout::Grid => {
             let pill_width = if has_hotkey { 78.0 } else { 88.0 };
             let pill = Rect::from_min_size(
-                rect.left_bottom() + Vec2::new(12.0, -34.0),
-                Vec2::new(pill_width, 24.0),
+                rect.left_bottom() + Vec2::new(CARD_PAD, -(CARD_ROW_H + 12.0)),
+                Vec2::new(pill_width, CARD_ROW_H),
             );
             ItemGeometry {
                 radius: theme::RADIUS_LG,
                 flash_overlay: true,
                 hover_tag: "card_hover",
                 name: Rect::from_min_max(
-                    rect.left_top() + Vec2::new(13.0, 30.0),
-                    Pos2::new(rect.right() - 38.0, rect.top() + 68.0),
+                    rect.left_top() + Vec2::new(CARD_PAD, 34.0),
+                    Pos2::new(rect.right() - 38.0, rect.top() + 72.0),
                 ),
                 name_font: theme::medium(17.0),
                 pill,
@@ -8987,26 +9062,26 @@ fn item_geometry(
                 pill_font: 12.5,
                 // Compact RAM / disk / missing chip at the top-left.
                 chip: Some(Rect::from_min_size(
-                    rect.left_top() + Vec2::new(10.0, 8.0),
+                    rect.left_top() + Vec2::new(12.0, 10.0),
                     Vec2::new(54.0, 20.0),
                 )),
                 chip_tag: "ram",
                 chip_font: 10.5,
                 // Close button: clean vector X, exactly centered.
                 close: Rect::from_min_size(
-                    rect.right_top() + Vec2::new(-30.0, 7.0),
-                    Vec2::new(22.0, 22.0),
+                    rect.right_top() + Vec2::new(-34.0, 9.0),
+                    Vec2::new(24.0, 24.0),
                 ),
                 close_tag: "close",
                 volume: Some(Rect::from_min_max(
-                    Pos2::new(pill.right() + 10.0, rect.bottom() - 34.0),
-                    Pos2::new(rect.right() - 12.0, rect.bottom() - 10.0),
+                    Pos2::new(pill.right() + 12.0, rect.bottom() - (CARD_ROW_H + 12.0)),
+                    Pos2::new(rect.right() - CARD_PAD, rect.bottom() - 12.0),
                 )),
                 volume_tag: "cardvol",
                 volume_compact: false,
                 progress: Rect::from_min_max(
-                    Pos2::new(rect.left() + 10.0, rect.bottom() - 4.0),
-                    Pos2::new(rect.right() - 10.0, rect.bottom() - 2.0),
+                    Pos2::new(rect.left() + 12.0, rect.bottom() - 5.0),
+                    Pos2::new(rect.right() - 12.0, rect.bottom() - 3.0),
                 ),
                 progress_alpha: 45,
             }
